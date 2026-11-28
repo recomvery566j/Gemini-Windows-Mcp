@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         pc-work-mcp Gemini Bridge
-// @namespace    https://pc-work-mcp.local/
-// @version      1.2.0
-// @description  连接 Gemini 网页端与本地 pc-work-mcp：实时同步会话 ID（含首轮异步捕获）、监听文件上传完成自动发送、将网页端生成的图片/视频/音乐下载落盘到指定目录。
+// @name         Gemini Local MCP Bridge
+// @namespace    https://github.com/recomvery566j/
+// @version      2.1.0
+// @description  Gemini 网页端统一本地桥接脚本 —— 按槽位独立对接两个职责不同、物理分立的开源后端（不做后端融合）：🛠 单兵工作台底座 Gemini-Windows-Mcp (:15672) 与 🎯 主从编排调度台 Web2Pc-Harness (:15673)。支持双槽位一键秒切与按会话记忆、草稿避让锁、跨设备会话自动同步与多派发合批唤醒。
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -17,6 +17,25 @@
 // @run-at       document-idle
 // ==/UserScript==
 
+/*
+ * ============================================================================
+ * 【双独立项目说明 · 物理分立不做融合】
+ * 本油猴脚本仅在浏览器端提供统一槽位切换与会话桥接，后端对应两个完全独立的开源仓库：
+ *
+ *   1. 🛠 单兵工作台底座 —— Gemini-Windows-Mcp (默认 :15672)
+ *      仓库: https://github.com/recomvery566j/Gemini-Windows-Mcp
+ *      定位: Web 端 Gemini 亲自读写本地文件、执行 PowerShell/Python/Bash、上传下载媒体。
+ *
+ *   2. 🎯 主从编排调度台 —— Web2Pc-Harness (默认 :15673)
+ *      仓库: https://github.com/recomvery566j/web2pc-harness
+ *      定位: Web 端 Gemini 仅作只读侦察、拆单派发与增量 Diff 验收；本地独立 Worker 多路并行施工。
+ *
+ * 为什么要拆成两个独立服务而不合并成一个 MCP？
+ *   - 物理收缴主控写权限，根治主控越俎代庖亲自改代码；
+ *   - 规避云端 MCP 网关对同一服务端点缓存历史工具列表造成的单兵/主从工具面串扰。
+ * ============================================================================
+ */
+
 (function () {
   'use strict';
 
@@ -24,13 +43,205 @@
   if (window.top !== window.self) return;
   if (location.pathname.startsWith('/_/')) return;
 
-  // 若通过 /bridge/pc-work-mcp-gemini.user.js?token=... 安装，服务端会自动填入本机地址与 Token
-  const EMBEDDED_BASE_URL = "__PC_WORK_MCP_BASE_URL__";
-  const EMBEDDED_TOKEN = "__PC_WORK_MCP_TOKEN__";
+  // 防双开幂等锁：若页面已挂载过本脚本实例，避免重复注册监听器
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  if (pageWin.__pcMcpDualBridgeActive) return;
+  pageWin.__pcMcpDualBridgeActive = true;
 
-  const KEY_BASE_URL = 'pc_work_mcp_base_url';
-  const KEY_TOKEN = 'pc_work_mcp_token';
+  // -------------------------------------------------------------------------
+  // 服务端动态注入占位符（兼容 Gemini-Windows-Mcp 与 Web2Pc-Harness 双端在线安装链接）
+  // -------------------------------------------------------------------------
+  const EMBEDDED_WORK_BASE_URL = "__PC_WORK_MCP_BASE_URL__";
+  const EMBEDDED_WORK_TOKEN = "__PC_WORK_MCP_TOKEN__";
+  const EMBEDDED_HARNESS_BASE_URL = "__PC_HARNESS_MCP_BASE_URL__";
+  const EMBEDDED_HARNESS_TOKEN = "__PC_HARNESS_MCP_TOKEN__";
+  const EMBEDDED_DEFAULT_SLOT = "__EMBEDDED_DEFAULT_SLOT__";
+
+  const SOLO_REPO_URL = 'https://github.com/recomvery566j/Gemini-Windows-Mcp';
+  const HARNESS_REPO_URL = 'https://github.com/recomvery566j/web2pc-harness';
+
+  // 存储键：solo 槽位 100% 沿用旧版键名，老用户升级零配置无缝继承
+  const KEY_SOLO_BASE_URL = 'pc_work_mcp_base_url';
+  const KEY_SOLO_TOKEN = 'pc_work_mcp_token';
+  const KEY_HARNESS_BASE_URL = 'pc_harness_mcp_base_url';
+  const KEY_HARNESS_TOKEN = 'pc_harness_mcp_token';
+  const KEY_ACTIVE_SLOT = 'pc_mcp_active_slot';
+  const KEY_SLOT_MEMORY_ENABLED = 'pc_mcp_slot_memory_enabled';
+  const KEY_CONV_SLOT_MAP = 'pc_mcp_conv_slot_map';
   const TAB_ID_KEY = 'pc_work_mcp_tab_id';
+
+  const DEFAULT_SOLO_URL = 'http://127.0.0.1:15672';
+  const DEFAULT_HARNESS_URL = 'http://127.0.0.1:15673';
+  const MAX_REMEMBERED_CONVERSATIONS = 80;
+
+  const SLOT_META = {
+    solo: {
+      id: 'solo',
+      shortBadge: '🛠 单兵',
+      panelTitle: '🛠 Gemini-Windows-Mcp 单兵台 (:15672)',
+      repoUrl: SOLO_REPO_URL,
+      accent: '#3b82f6',
+      accentBg: 'rgba(37, 99, 235, 0.22)',
+      accentBorder: 'rgba(96, 165, 250, 0.55)',
+      defaultUrl: DEFAULT_SOLO_URL,
+    },
+    harness: {
+      id: 'harness',
+      shortBadge: '🎯 主从',
+      panelTitle: '🎯 Web2Pc-Harness 主从台 (:15673)',
+      repoUrl: HARNESS_REPO_URL,
+      accent: '#f59e0b',
+      accentBg: 'rgba(217, 119, 6, 0.24)',
+      accentBorder: 'rgba(251, 191, 36, 0.6)',
+      defaultUrl: DEFAULT_HARNESS_URL,
+    },
+  };
+
+  function isInjectedValue(val) {
+    const s = String(val || '').trim();
+    return Boolean(s && !s.startsWith('__PC_'));
+  }
+
+  function normalizeSlot(slot) {
+    return slot === 'harness' ? 'harness' : 'solo';
+  }
+
+  function detectDefaultSlot() {
+    const saved = String(GM_getValue(KEY_ACTIVE_SLOT, '') || '').trim();
+    if (saved === 'solo' || saved === 'harness') return saved;
+    if (EMBEDDED_DEFAULT_SLOT === 'harness' || EMBEDDED_DEFAULT_SLOT === 'solo') {
+      return EMBEDDED_DEFAULT_SLOT;
+    }
+    if (isInjectedValue(EMBEDDED_HARNESS_TOKEN) || isInjectedValue(EMBEDDED_HARNESS_BASE_URL)) {
+      return 'harness';
+    }
+    if (isInjectedValue(EMBEDDED_WORK_BASE_URL) && /:15673(\/|$)/.test(EMBEDDED_WORK_BASE_URL)) {
+      return 'harness';
+    }
+    const hTok = String(GM_getValue(KEY_HARNESS_TOKEN, '') || '').trim();
+    const sTok = String(GM_getValue(KEY_SOLO_TOKEN, '') || '').trim();
+    if (hTok && !sTok) return 'harness';
+    return 'solo';
+  }
+
+  let activeSlot = detectDefaultSlot();
+
+  function getActiveSlot() {
+    return activeSlot;
+  }
+
+  function getSlotBaseUrl(slot = activeSlot) {
+    const target = normalizeSlot(slot);
+    if (target === 'harness') {
+      const saved = String(GM_getValue(KEY_HARNESS_BASE_URL, '') || '').trim();
+      if (saved) return saved.replace(/\/+$/, '');
+      if (isInjectedValue(EMBEDDED_HARNESS_BASE_URL)) {
+        return EMBEDDED_HARNESS_BASE_URL.trim().replace(/\/+$/, '');
+      }
+      if (isInjectedValue(EMBEDDED_WORK_BASE_URL) && /:15673(\/|$)/.test(EMBEDDED_WORK_BASE_URL)) {
+        return EMBEDDED_WORK_BASE_URL.trim().replace(/\/+$/, '');
+      }
+      return DEFAULT_HARNESS_URL;
+    }
+    const saved = String(GM_getValue(KEY_SOLO_BASE_URL, '') || '').trim();
+    if (saved) return saved.replace(/\/+$/, '');
+    if (isInjectedValue(EMBEDDED_WORK_BASE_URL) && !/:15673(\/|$)/.test(EMBEDDED_WORK_BASE_URL)) {
+      return EMBEDDED_WORK_BASE_URL.trim().replace(/\/+$/, '');
+    }
+    return DEFAULT_SOLO_URL;
+  }
+
+  function getSlotToken(slot = activeSlot) {
+    const target = normalizeSlot(slot);
+    if (target === 'harness') {
+      const saved = String(GM_getValue(KEY_HARNESS_TOKEN, '') || '').trim();
+      if (saved) return saved;
+      if (isInjectedValue(EMBEDDED_HARNESS_TOKEN)) {
+        return EMBEDDED_HARNESS_TOKEN.trim();
+      }
+      if (
+        isInjectedValue(EMBEDDED_WORK_TOKEN) &&
+        isInjectedValue(EMBEDDED_WORK_BASE_URL) &&
+        /:15673(\/|$)/.test(EMBEDDED_WORK_BASE_URL)
+      ) {
+        return EMBEDDED_WORK_TOKEN.trim();
+      }
+      return '';
+    }
+    const saved = String(GM_getValue(KEY_SOLO_TOKEN, '') || '').trim();
+    if (saved) return saved;
+    if (isInjectedValue(EMBEDDED_WORK_TOKEN) && !/:15673(\/|$)/.test(EMBEDDED_WORK_BASE_URL || '')) {
+      return EMBEDDED_WORK_TOKEN.trim();
+    }
+    return '';
+  }
+
+  function setSlotConfig(slot, baseUrl, token) {
+    const target = normalizeSlot(slot);
+    const cleanUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const cleanTok = String(token || '').trim();
+    if (target === 'harness') {
+      GM_setValue(KEY_HARNESS_BASE_URL, cleanUrl);
+      GM_setValue(KEY_HARNESS_TOKEN, cleanTok);
+    } else {
+      GM_setValue(KEY_SOLO_BASE_URL, cleanUrl);
+      GM_setValue(KEY_SOLO_TOKEN, cleanTok);
+    }
+  }
+
+  function getBaseUrl() {
+    return getSlotBaseUrl(activeSlot);
+  }
+
+  function getToken() {
+    return getSlotToken(activeSlot);
+  }
+
+  function isSlotMemoryEnabled() {
+    const raw = GM_getValue(KEY_SLOT_MEMORY_ENABLED, true);
+    return raw !== false && raw !== 'false';
+  }
+
+  function setSlotMemoryEnabled(enabled) {
+    GM_setValue(KEY_SLOT_MEMORY_ENABLED, Boolean(enabled));
+  }
+
+  function loadConvSlotEntries() {
+    try {
+      const raw = GM_getValue(KEY_CONV_SLOT_MAP, '[]');
+      const parsed = typeof raw === 'string' ? JSON.parse(raw || '[]') : raw;
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (it) => it && typeof it.cid === 'string' && (it.slot === 'solo' || it.slot === 'harness')
+        );
+      }
+      if (parsed && typeof parsed === 'object') {
+        return Object.entries(parsed)
+          .filter(([k, v]) => k && (v === 'solo' || v === 'harness'))
+          .map(([cid, slot]) => ({ cid, slot, ts: 0 }));
+      }
+    } catch {}
+    return [];
+  }
+
+  function saveConvSlotEntries(entries) {
+    const trimmed = entries.slice(-MAX_REMEMBERED_CONVERSATIONS);
+    GM_setValue(KEY_CONV_SLOT_MAP, JSON.stringify(trimmed));
+  }
+
+  function rememberConversationSlot(cid, slot) {
+    if (!cid || !isSlotMemoryEnabled()) return;
+    const cleanSlot = normalizeSlot(slot);
+    const entries = loadConvSlotEntries().filter((it) => it.cid !== cid);
+    entries.push({ cid, slot: cleanSlot, ts: Date.now() });
+    saveConvSlotEntries(entries);
+  }
+
+  function getRememberedSlotForConversation(cid) {
+    if (!cid || !isSlotMemoryEnabled()) return null;
+    const found = loadConvSlotEntries().find((it) => it.cid === cid);
+    return found ? normalizeSlot(found.slot) : null;
+  }
 
   function getTabId() {
     let tid = sessionStorage.getItem(TAB_ID_KEY);
@@ -41,29 +252,90 @@
     return tid;
   }
 
-  function getBaseUrl() {
-    const saved = String(GM_getValue(KEY_BASE_URL, '') || '').trim();
-    if (saved) return saved.replace(/\/+$/, '');
-    if (EMBEDDED_BASE_URL && !EMBEDDED_BASE_URL.includes('__PC_WORK_MCP')) {
-      return EMBEDDED_BASE_URL.replace(/\/+$/, '');
-    }
-    return 'http://127.0.0.1:15672';
-  }
-
-  function getToken() {
-    const saved = String(GM_getValue(KEY_TOKEN, '') || '').trim();
-    if (saved) return saved;
-    if (EMBEDDED_TOKEN && !EMBEDDED_TOKEN.includes('__PC_WORK_MCP')) {
-      return EMBEDDED_TOKEN.trim();
-    }
-    return '';
-  }
-
   const TAB_ID = getTabId();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // -------------------------------------------------------------------------
-  // 网络监听：追踪原生上传并发计数与生成产物 CDN URL
+  // 轻提示 Toast（Shadow DOM 隔离，TrustedHTML 安全）
+  // -------------------------------------------------------------------------
+  let toastHost = null;
+  let toastRoot = null;
+
+  function ensureToastRoot() {
+    if (toastHost && toastHost.isConnected && toastRoot) return toastRoot;
+    if (!document.body && !document.documentElement) return null;
+    toastHost = document.createElement('div');
+    toastHost.id = 'pc-mcp-toast-host';
+    Object.assign(toastHost.style, {
+      position: 'fixed',
+      top: '18px',
+      right: '18px',
+      zIndex: '100010',
+      pointerEvents: 'none',
+    });
+    toastRoot = typeof toastHost.attachShadow === 'function'
+      ? toastHost.attachShadow({ mode: 'closed' })
+      : toastHost;
+    const list = document.createElement('div');
+    list.id = 'toast-list';
+    Object.assign(list.style, {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '8px',
+      alignItems: 'flex-end',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+    });
+    toastRoot.appendChild(list);
+    (document.body || document.documentElement).appendChild(toastHost);
+    return toastRoot;
+  }
+
+  function showToast(message, kind = 'info', durationMs = 3400) {
+    const root = ensureToastRoot();
+    if (!root) return;
+    const list = root.firstChild;
+    if (!list) return;
+
+    const palette = {
+      info: { border: '#3b82f6', bg: 'rgba(24, 24, 27, 0.95)', fg: '#e4e4e7' },
+      success: { border: '#10b981', bg: 'rgba(20, 29, 25, 0.96)', fg: '#d1fae5' },
+      warn: { border: '#f59e0b', bg: 'rgba(31, 25, 16, 0.96)', fg: '#fef3c7' },
+      error: { border: '#ef4444', bg: 'rgba(34, 18, 20, 0.96)', fg: '#fee2e2' },
+    };
+    const theme = palette[kind] || palette.info;
+
+    const item = document.createElement('div');
+    item.textContent = String(message || '');
+    Object.assign(item.style, {
+      maxWidth: '380px',
+      padding: '9px 13px',
+      borderRadius: '10px',
+      background: theme.bg,
+      color: theme.fg,
+      border: `1px solid ${theme.border}`,
+      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)',
+      fontSize: '12px',
+      lineHeight: '1.45',
+      wordBreak: 'break-word',
+      opacity: '0',
+      transform: 'translateY(-6px)',
+      transition: 'opacity 0.18s ease, transform 0.18s ease',
+      pointerEvents: 'auto',
+    });
+    list.appendChild(item);
+    requestAnimationFrame(() => {
+      item.style.opacity = '1';
+      item.style.transform = 'translateY(0)';
+    });
+    setTimeout(() => {
+      item.style.opacity = '0';
+      item.style.transform = 'translateY(-6px)';
+      setTimeout(() => item.remove(), 200);
+    }, durationMs);
+  }
+
+  // -------------------------------------------------------------------------
+  // 网络监听：追踪原生上传并发计数与生成产物 CDN URL（100% 保留单兵能力）
   // -------------------------------------------------------------------------
   let inflightUploads = 0;
   let lastUploadDoneAt = 0;
@@ -191,7 +463,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // GM_xmlhttpRequest 封装（绕开页面 CSP 与 Mixed Content 限制访问本机 MCP）
+  // GM_xmlhttpRequest 封装（支持双槽位指定调用与 Bearer + X-Auth-Token 双头鉴权）
   // -------------------------------------------------------------------------
   function gmRequest({ method = 'GET', url, headers = {}, data = undefined, responseType = 'json', timeout = 30000 }) {
     return new Promise((resolve, reject) => {
@@ -214,7 +486,9 @@
               resolve(res);
             }
           } else {
-            reject(new Error(`HTTP ${res.status}: ${(res.responseText || '').slice(0, 160)}`));
+            const err = new Error(`HTTP ${res.status}: ${(res.responseText || '').slice(0, 160)}`);
+            err.status = res.status;
+            reject(err);
           }
         },
         onerror: (err) => reject(new Error(err?.error || 'network error')),
@@ -223,11 +497,13 @@
     });
   }
 
-  function mcpJson(method, path, bodyObj) {
-    const token = getToken();
-    if (!token) return Promise.reject(new Error('未配置 MCP Auth Token'));
+  function mcpJsonForSlot(slot, method, path, bodyObj) {
+    const target = normalizeSlot(slot);
+    const token = getSlotToken(target);
+    if (!token) return Promise.reject(new Error(`未配置 ${SLOT_META[target].panelTitle} Auth Token`));
     const headers = {
       Authorization: 'Bearer ' + token,
+      'X-Auth-Token': token,
     };
     let data;
     if (bodyObj !== undefined) {
@@ -236,35 +512,45 @@
     }
     return gmRequest({
       method,
-      url: getBaseUrl() + path,
+      url: getSlotBaseUrl(target) + path,
       headers,
       data,
       responseType: 'json',
     });
   }
 
-  function mcpDownloadBuffer(path) {
-    const token = getToken();
+  function mcpJson(method, path, bodyObj) {
+    return mcpJsonForSlot(activeSlot, method, path, bodyObj);
+  }
+
+  function mcpDownloadBuffer(path, slot = activeSlot) {
+    const target = normalizeSlot(slot);
+    const token = getSlotToken(target);
     return gmRequest({
       method: 'GET',
-      url: getBaseUrl() + path,
-      headers: { Authorization: 'Bearer ' + token },
+      url: getSlotBaseUrl(target) + path,
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'X-Auth-Token': token,
+      },
       responseType: 'arraybuffer',
       timeout: 120000,
     }).then((res) => res.response);
   }
 
-  function mcpUploadArtifact(taskId, index, filename, mimeType, buffer) {
-    const token = getToken();
+  function mcpUploadArtifact(taskId, index, filename, mimeType, buffer, slot = activeSlot) {
+    const target = normalizeSlot(slot);
+    const token = getSlotToken(target);
     const qs =
       `task_id=${encodeURIComponent(taskId)}&index=${encodeURIComponent(String(index))}` +
       `&filename=${encodeURIComponent(filename)}&mime=${encodeURIComponent(mimeType || 'application/octet-stream')}`;
     const blob = new Blob([buffer], { type: mimeType || 'application/octet-stream' });
     return gmRequest({
       method: 'POST',
-      url: `${getBaseUrl()}/bridge/task_upload?${qs}`,
+      url: `${getSlotBaseUrl(target)}/bridge/task_upload?${qs}`,
       headers: {
         Authorization: 'Bearer ' + token,
+        'X-Auth-Token': token,
         'Content-Type': mimeType || 'application/octet-stream',
       },
       data: blob,
@@ -273,19 +559,57 @@
     });
   }
 
+  // 统一任务结单：兼容 pc-harness-mcp (/bridge/tasks/<id>/complete) 与 pc-work-mcp (/bridge/task_result)
+  async function completeTask(taskId, status = 'completed', extra = {}, slot = activeSlot) {
+    if (!taskId) return null;
+    const target = normalizeSlot(slot);
+    const payload = {
+      task_id: taskId,
+      status,
+      conversation_id: getConversationId(),
+      tab_id: TAB_ID,
+      ...extra,
+    };
+    const encodedId = encodeURIComponent(String(taskId));
+    if (target === 'harness') {
+      try {
+        return await mcpJsonForSlot(target, 'POST', `/bridge/tasks/${encodedId}/complete`, payload);
+      } catch (err) {
+        if (err && err.status === 404) {
+          return await mcpJsonForSlot(target, 'POST', '/bridge/task_result', payload);
+        }
+        throw err;
+      }
+    } else {
+      try {
+        return await mcpJsonForSlot(target, 'POST', '/bridge/task_result', payload);
+      } catch (err) {
+        if (err && err.status === 404) {
+          return await mcpJsonForSlot(target, 'POST', `/bridge/tasks/${encodedId}/complete`, payload);
+        }
+        throw err;
+      }
+    }
+  }
+
   // -------------------------------------------------------------------------
-  // Gemini 会话 ID & DOM 探测工具（全量基于 createElement，严禁 innerHTML）
+  // Gemini 会话 ID & DOM 输入框探测工具（全量基于 createElement，零动态 HTML 拼接，兼容 TrustedHTML）
   // -------------------------------------------------------------------------
+  function getConversationIdFromUrl() {
+    const m = location.pathname.match(/^\/app\/([A-Za-z0-9_-]{6,64})/i);
+    return m ? m[1] : null;
+  }
+
   function getConversationId() {
-    const m = location.pathname.match(/^\/app\/([a-f0-9]{6,64})/i);
-    if (m) return m[1];
+    const fromUrl = getConversationIdFromUrl();
+    if (fromUrl) return fromUrl;
     // 首轮刚发出时侧边栏可能先于地址栏高亮出新会话链接
     const hasTurns = document.querySelectorAll('user-query, model-response').length > 0;
     if (hasTurns) {
       const activeNav = document.querySelector('a[href*="/app/"].is-active, a[href*="/app/"].mdc-list-item--activated');
       if (activeNav) {
         const href = activeNav.getAttribute('href') || '';
-        const m2 = href.match(/\/app\/([a-f0-9]{6,64})/i);
+        const m2 = href.match(/\/app\/([A-Za-z0-9_-]{6,64})/i);
         if (m2) return m2[1];
       }
     }
@@ -294,8 +618,76 @@
 
   function getEditorBox() {
     return document.querySelector(
-      'rich-textarea .ql-editor, div[contenteditable="true"][role="textbox"], rich-textarea textarea'
+      'rich-textarea .ql-editor, rich-textarea [contenteditable="true"], div[contenteditable="true"][role="textbox"], .ql-editor[contenteditable="true"], rich-textarea textarea, textarea[aria-label]'
     );
+  }
+
+  /**
+   * 精准读取当前 Gemini 输入框中的真实用户手敲草稿文本：
+   * 自动剔除零宽字符与 Quill 空编辑器常见的单个 '\n' 占位符 / ql-blank 空态。
+   */
+  function getComposerDraftText() {
+    const box = getEditorBox();
+    if (!box) return '';
+    if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+      const val = String(box.value || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+      return val.trim().length > 0 ? val : '';
+    }
+    if (box.classList && box.classList.contains('ql-blank')) {
+      return '';
+    }
+    const raw = String(box.innerText !== undefined ? box.innerText : (box.textContent || ''))
+      .replace(/[\u200B-\u200D\uFEFF]/g, '');
+    if (!raw || raw === '\n' || raw === '\r\n' || raw.trim().length === 0) {
+      return '';
+    }
+    // 去掉 Quill 段落末尾自带的单个换行，但完整保留用户多行草稿内容
+    return raw.replace(/\r?\n$/, '');
+  }
+
+  function dispatchComposerEvents(box, textVal = '') {
+    if (!box) return;
+    try {
+      box.dispatchEvent(new InputEvent('input', { bubbles: true, data: textVal, inputType: 'insertText' }));
+    } catch {
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    box.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' }));
+  }
+
+  async function clearComposerText() {
+    const box = getEditorBox();
+    if (!box) return;
+    box.focus();
+    if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+      box.value = '';
+      dispatchComposerEvents(box, '');
+      await sleep(80);
+      return;
+    }
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        sel.selectAllChildren(box);
+        document.execCommand('delete', false, null);
+      }
+    } catch {}
+    if (getComposerDraftText().trim().length > 0) {
+      while (box.firstChild) box.removeChild(box.firstChild);
+      const p = document.createElement('p');
+      p.appendChild(document.createElement('br'));
+      box.appendChild(p);
+      if (box.classList) box.classList.add('ql-blank');
+    }
+    dispatchComposerEvents(box, '');
+    await sleep(80);
+  }
+
+  async function setComposerText(fullText) {
+    await clearComposerText();
+    if (!fullText) return;
+    await insertPromptText(fullText);
   }
 
   function findSendButton() {
@@ -452,53 +844,73 @@
     if (!promptText) return;
     const box = getEditorBox();
     if (!box) throw new Error('未找到 Gemini 输入框');
-    const textVal = String(promptText);
-    const norm = (s) => String(s || '').replace(/\u200b/g, '').trim();
-    const isTextArea = box.tagName === 'TEXTAREA' || box.tagName === 'INPUT';
-    const before = isTextArea ? norm(box.value) : norm(box.textContent);
-
+    const text = String(promptText);
     box.focus();
-    try {
-      document.execCommand('insertText', false, textVal);
-    } catch (_) {}
 
-    const afterExec = isTextArea ? norm(box.value) : norm(box.textContent);
-    const probe = norm(textVal).slice(0, 24);
-    const insertedOk =
-      afterExec !== before && (!probe || afterExec.includes(probe));
+    if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+      const proto = box.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(box, text);
+      else box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(250);
+      return;
+    }
 
-    if (!insertedOk) {
-      if (isTextArea) {
-        box.value = before ? `${box.value}\n${textVal}` : textVal;
-      } else {
-        // Gemini Web enforces TrustedHTML: create <p> via DOM APIs without touching innerHTML.
-        if (before === '' || (box.classList && box.classList.contains('ql-blank'))) {
-          while (box.firstChild) box.removeChild(box.firstChild);
-        }
-        const frag = document.createDocumentFragment();
-        const lines = textVal.split(/\r?\n/);
-        for (const line of lines) {
-          const p = document.createElement('p');
-          if (line === '') {
-            p.appendChild(document.createElement('br'));
-          } else {
-            p.textContent = line;
-          }
-          frag.appendChild(p);
-        }
-        box.appendChild(frag);
-        if (box.classList) box.classList.remove('ql-blank');
-      }
+    const expectedMinLen = Math.max(1, Math.floor(text.trim().length * 0.5));
+    const getComposerLen = () =>
+      (box.innerText || box.textContent || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
+    const selectAllAndDelete = () => {
       try {
-        box.dispatchEvent(new InputEvent('input', { bubbles: true, data: textVal, inputType: 'insertText' }));
+        box.focus();
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand('delete', false, null);
+      } catch (_) {}
+    };
+
+    // Stage 1: Synthetic Clipboard Paste
+    selectAllAndDelete();
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      box.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+    } catch (_) {}
+    await sleep(60);
+
+    // Stage 2: execCommand('insertText') Fallback
+    if (getComposerLen() < expectedMinLen) {
+      selectAllAndDelete();
+      try {
+        document.execCommand('insertText', false, text);
+      } catch (_) {}
+      await sleep(60);
+    }
+
+    // Stage 3: TrustedHTML-Safe Paragraph DOM Construction + InputEvent Fallback
+    if (getComposerLen() < expectedMinLen) {
+      const pNodes = text.replace(/\r\n/g, '\n').split('\n').map((ln) => {
+        const p = document.createElement('p');
+        p.textContent = ln || '\u200B';
+        return p;
+      });
+      box.replaceChildren(...pNodes);
+      if (box.classList) box.classList.remove('ql-blank');
+      try {
+        box.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertFromPaste', data: text }));
       } catch (_) {
         box.dispatchEvent(new Event('input', { bubbles: true }));
       }
       box.dispatchEvent(new Event('change', { bubbles: true }));
-      box.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' }));
-    } else {
-      box.dispatchEvent(new Event('input', { bubbles: true }));
     }
+
+    // Settle wait so Angular/Quill send button unlocks reliably
     await sleep(250);
   }
 
@@ -588,13 +1000,11 @@
     const resps = Array.from(document.querySelectorAll('model-response'));
     if (resps.length > minRespIndex) {
       if (allowHistoryScan) {
-        // 从最新一条回答往前找最近一条包含生成产物的 model-response（兼容“先生成图，下一轮再调用保存工具”）
         for (let i = resps.length - 1; i >= minRespIndex; i--) {
           const found = extractMediaFromResponseEl(resps[i], kind);
           if (found.length > 0) return found;
         }
       } else {
-        // 若本次由 trigger_prompt 主动触发了新一轮生成，只扫描新产生的回复节点
         for (let i = resps.length - 1; i >= minRespIndex; i--) {
           const found = extractMediaFromResponseEl(resps[i], kind);
           if (found.length > 0) return found;
@@ -668,11 +1078,389 @@
   }
 
   // -------------------------------------------------------------------------
-  // 任务执行器
+  // 输入框手敲草稿礼貌避让锁（防吞字核心体验）
+  // -------------------------------------------------------------------------
+  let pendingDraftWakeup = null;
+  const handledWakeupTaskIds = new Set();
+  let draftCardHost = null;
+  let draftCardRoot = null;
+
+  function rememberHandledTaskId(taskId) {
+    if (!taskId) return;
+    handledWakeupTaskIds.add(String(taskId));
+    if (handledWakeupTaskIds.size > 120) {
+      const oldest = handledWakeupTaskIds.values().next().value;
+      handledWakeupTaskIds.delete(oldest);
+    }
+  }
+
+  function clearPendingDraftWakeup() {
+    if (pendingDraftWakeup && pendingDraftWakeup.timerId) {
+      clearInterval(pendingDraftWakeup.timerId);
+    }
+    pendingDraftWakeup = null;
+    if (draftCardHost) {
+      draftCardHost.remove();
+      draftCardHost = null;
+      draftCardRoot = null;
+    }
+  }
+
+  async function waitForComposerClearedAfterSend(maxWaitMs = 3000) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      if (getComposerDraftText().trim().length === 0) return true;
+      await sleep(120);
+    }
+    return false;
+  }
+
+  async function waitUntilGenerationSettled(cooldownMs = 3000, maxWaitMs = 180000) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      while (isGenerating() && Date.now() - start < maxWaitMs) {
+        await sleep(300);
+      }
+      if (cooldownMs > 0) {
+        await sleep(cooldownMs);
+      }
+      if (!isGenerating()) return true;
+    }
+    return !isGenerating();
+  }
+
+  function renderDraftAvoidanceCard(wakeup) {
+    if (!document.body && !document.documentElement) return;
+    if (!draftCardHost || !draftCardHost.isConnected) {
+      draftCardHost = document.createElement('div');
+      draftCardHost.id = 'pc-mcp-draft-avoidance-host';
+      Object.assign(draftCardHost.style, {
+        position: 'fixed',
+        bottom: '50px',
+        right: '16px',
+        zIndex: '100005',
+        maxWidth: '430px',
+        width: 'calc(100vw - 32px)',
+      });
+      draftCardRoot = typeof draftCardHost.attachShadow === 'function'
+        ? draftCardHost.attachShadow({ mode: 'closed' })
+        : draftCardHost;
+      (document.body || document.documentElement).appendChild(draftCardHost);
+    }
+
+    while (draftCardRoot.firstChild) draftCardRoot.removeChild(draftCardRoot.firstChild);
+
+    const card = document.createElement('div');
+    Object.assign(card.style, {
+      background: 'linear-gradient(180deg, #1f1b16 0%, #18181b 100%)',
+      color: '#f4f4f5',
+      border: '1px solid #f59e0b',
+      borderRadius: '12px',
+      padding: '14px',
+      boxShadow: '0 12px 34px rgba(0, 0, 0, 0.62)',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+      fontSize: '12px',
+      lineHeight: '1.5',
+    });
+
+    const hdr = document.createElement('div');
+    Object.assign(hdr.style, {
+      fontWeight: '700',
+      fontSize: '13px',
+      color: '#fbbf24',
+      marginBottom: '6px',
+    });
+    hdr.textContent = '📦 从端已汇报（检测到输入框有未发草稿，已暂停自动填入）';
+    card.appendChild(hdr);
+
+    const meta = (wakeup.task && wakeup.task.harness_meta) || {};
+    if (meta.tag) {
+      const badgeRow = document.createElement('div');
+      Object.assign(badgeRow.style, {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '2px 8px',
+        borderRadius: '999px',
+        background: 'rgba(245, 158, 11, 0.16)',
+        border: '1px solid rgba(251, 191, 36, 0.4)',
+        color: '#fde68a',
+        fontSize: '11px',
+        marginBottom: '8px',
+      });
+      badgeRow.textContent = `🎯 工单 ${meta.tag}${meta.round ? ` · R${meta.round}` : ''}${meta.status ? ` · ${meta.status}` : ''}`;
+      card.appendChild(badgeRow);
+    }
+
+    const preview = document.createElement('div');
+    const cleanPrompt = String(wakeup.prompt || '').trim();
+    preview.textContent = cleanPrompt.length > 220 ? cleanPrompt.slice(0, 220) + '…' : cleanPrompt;
+    Object.assign(preview.style, {
+      background: '#111214',
+      border: '1px solid #27272a',
+      borderRadius: '8px',
+      padding: '8px 10px',
+      marginBottom: '8px',
+      color: '#d4d4d8',
+      fontSize: '11.5px',
+      maxHeight: '100px',
+      overflowY: 'auto',
+      whiteSpace: 'pre-wrap',
+      wordBreak: 'break-word',
+    });
+    card.appendChild(preview);
+
+    const liveHint = document.createElement('div');
+    liveHint.textContent = '💡 绝不覆盖您的手敲草稿：若您直接发送或删空草稿，空闲冷却后将自动顺滑补发。';
+    Object.assign(liveHint.style, {
+      fontSize: '11px',
+      color: '#a1a1aa',
+      marginBottom: '10px',
+    });
+    wakeup.liveHintEl = liveHint;
+    card.appendChild(liveHint);
+
+    const btnCol = document.createElement('div');
+    Object.assign(btnCol.style, {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: '6px',
+    });
+
+    const allBtns = [];
+    const createActionBtn = (label, bg, border, fg, onClick) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      Object.assign(b.style, {
+        padding: '6px 10px',
+        borderRadius: '7px',
+        border,
+        background: bg,
+        color: fg,
+        fontSize: '12px',
+        fontWeight: '600',
+        cursor: 'pointer',
+      });
+      b.addEventListener('click', async () => {
+        if (wakeup.delivering) return;
+        wakeup.delivering = true;
+        allBtns.forEach((btn) => {
+          btn.disabled = true;
+          btn.style.opacity = '0.55';
+        });
+        try {
+          await onClick();
+        } catch (err) {
+          const msg = String(err && err.message ? err.message : err);
+          showToast('处理唤醒消息失败: ' + msg, 'error');
+          wakeup.delivering = false;
+          allBtns.forEach((btn) => {
+            btn.disabled = false;
+            btn.style.opacity = '1';
+          });
+        }
+      });
+      allBtns.push(b);
+      btnCol.appendChild(b);
+    };
+
+    // 按钮 1：[⚡ 暂存草稿立即唤醒]
+    createActionBtn('⚡ 暂存草稿立即唤醒', '#d97706', 'none', '#ffffff', async () => {
+      const stashedDraft = getComposerDraftText();
+      const targetTaskId = wakeup.taskId;
+      const targetPrompt = wakeup.prompt;
+      const targetSlot = wakeup.slot;
+      const turnIdx = wakeup.task && wakeup.task.turn_index;
+
+      rememberHandledTaskId(targetTaskId);
+      clearPendingDraftWakeup();
+      setPillStatus('暂存草稿并发送唤醒...', '#f59e0b');
+
+      if (isGenerating()) {
+        await waitUntilGenerationSettled(3000, 120000);
+      }
+      await clearComposerText();
+      await insertPromptText(targetPrompt);
+      await clickSendOnce();
+
+      await completeTask(
+        targetTaskId,
+        'completed',
+        { result: { mode: 'stash_draft_and_send', turn_index: turnIdx, restored_draft_chars: stashedDraft.length } },
+        targetSlot
+      ).catch(() => null);
+
+      if (stashedDraft.trim().length > 0) {
+        await waitForComposerClearedAfterSend(3000);
+        await sleep(1500);
+        await setComposerText(stashedDraft);
+        showToast('⚡ 已立即发送从端唤醒，并已将您刚才手敲的草稿还原回输入框！', 'success', 4500);
+      } else {
+        showToast('⚡ 已立即发送从端唤醒消息！', 'success');
+      }
+      setPillStatus('唤醒已发 & 草稿已还原', '#10b981');
+    });
+
+    // 按钮 2：[📎 追加到草稿末尾]
+    createActionBtn('📎 追加到草稿末尾', '#2563eb', 'none', '#ffffff', async () => {
+      const curDraft = getComposerDraftText();
+      const targetTaskId = wakeup.taskId;
+      const targetPrompt = wakeup.prompt;
+      const targetSlot = wakeup.slot;
+      const turnIdx = wakeup.task && wakeup.task.turn_index;
+
+      const merged = curDraft.trim().length > 0
+        ? `${curDraft.replace(/\s+$/, '')}\n\n${targetPrompt}`
+        : targetPrompt;
+
+      rememberHandledTaskId(targetTaskId);
+      clearPendingDraftWakeup();
+      await setComposerText(merged);
+
+      await completeTask(
+        targetTaskId,
+        'completed',
+        { result: { mode: 'appended_to_draft', turn_index: turnIdx } },
+        targetSlot
+      ).catch(() => null);
+
+      setPillStatus('已追加至草稿末尾', '#3b82f6');
+      showToast('📎 已追加到当前草稿末尾（未自动点发送，您可检查后手动发送）。', 'info', 4000);
+    });
+
+    // 按钮 3：[✕ 忽略本次自动填入]
+    createActionBtn('✕ 忽略本次自动填入', 'transparent', '1px solid #52525b', '#e4e4e7', async () => {
+      const targetTaskId = wakeup.taskId;
+      const targetSlot = wakeup.slot;
+      const turnIdx = wakeup.task && wakeup.task.turn_index;
+
+      rememberHandledTaskId(targetTaskId);
+      clearPendingDraftWakeup();
+      await completeTask(
+        targetTaskId,
+        'completed',
+        { result: { mode: 'ignored_by_user', turn_index: turnIdx } },
+        targetSlot
+      ).catch(() => null);
+
+      setPillStatus('已忽略本次填入', '#71717a');
+      showToast('已忽略本次自动填入并结单。', 'info');
+    });
+
+    card.appendChild(btnCol);
+    draftCardRoot.appendChild(card);
+  }
+
+  function deferWakeupForDraft(task, slot = activeSlot) {
+    const taskId = String(task.task_id || task.id || '');
+    if (pendingDraftWakeup && pendingDraftWakeup.taskId === taskId) {
+      return;
+    }
+    if (pendingDraftWakeup) {
+      // 若有新唤醒取代了旧挂起卡片，先把旧单平滑结清再替换新卡
+      const prev = pendingDraftWakeup;
+      clearPendingDraftWakeup();
+      completeTask(prev.taskId, 'cancelled', { error: 'superseded_by_newer_wakeup' }, prev.slot).catch(() => null);
+    }
+
+    const wakeup = {
+      taskId,
+      slot: normalizeSlot(slot),
+      task,
+      prompt: String(task.prompt || ''),
+      createdAt: Date.now(),
+      wasGenerating: false,
+      lastGenEndedAt: 0,
+      emptyTicks: 0,
+      delivering: false,
+      liveHintEl: null,
+      timerId: null,
+    };
+    pendingDraftWakeup = wakeup;
+
+    // 先向后端温和回报 running 接管态（忽略不支持 running 更新的端点错误）
+    completeTask(taskId, 'running', { result: { deferred_by_draft_lock: true } }, wakeup.slot).catch(() => null);
+    setPillStatus('草稿避让挂起中...', '#f59e0b');
+    renderDraftAvoidanceCard(wakeup);
+
+    // 每 1000ms 轻量巡检：若用户自行发走草稿或清空了草稿，等生成冷却后自动顺滑补发！
+    wakeup.timerId = setInterval(async () => {
+      if (!pendingDraftWakeup || pendingDraftWakeup !== wakeup || wakeup.delivering) return;
+
+      if (isGenerating()) {
+        wakeup.wasGenerating = true;
+        wakeup.lastGenEndedAt = Date.now();
+        wakeup.emptyTicks = 0;
+        if (wakeup.liveHintEl) {
+          wakeup.liveHintEl.textContent = '⏳ 检测到当前正在生成回答，待本轮生成结束并冷却 3s 后将自动为您补发...';
+          wakeup.liveHintEl.style.color = '#fcd34d';
+        }
+        return;
+      }
+
+      if (wakeup.wasGenerating) {
+        wakeup.wasGenerating = false;
+        wakeup.lastGenEndedAt = Date.now();
+      }
+
+      const sinceGenEnded = wakeup.lastGenEndedAt > 0 ? Date.now() - wakeup.lastGenEndedAt : Infinity;
+      if (sinceGenEnded < 3000) {
+        const remSec = Math.max(1, Math.ceil((3000 - sinceGenEnded) / 1000));
+        if (wakeup.liveHintEl) {
+          wakeup.liveHintEl.textContent = `⏳ 生成已结束，正在冷却确认空闲 (${remSec}s)...`;
+          wakeup.liveHintEl.style.color = '#93c5fd';
+        }
+        return;
+      }
+
+      const curDraft = getComposerDraftText();
+      if (curDraft.trim().length > 0) {
+        wakeup.emptyTicks = 0;
+        if (wakeup.liveHintEl) {
+          wakeup.liveHintEl.textContent = '💡 绝不覆盖您的手敲草稿：若您直接发送或删空草稿，空闲冷却后将自动顺滑补发。';
+          wakeup.liveHintEl.style.color = '#a1a1aa';
+        }
+        return;
+      }
+
+      wakeup.emptyTicks += 1;
+      // 若刚经历完 3s 生成冷却则可立即补发；若是用户手动删空草稿，连续 2 次巡检为空再补发以防删字瞬间误触
+      const neededTicks = wakeup.lastGenEndedAt > 0 ? 1 : 2;
+      if (wakeup.emptyTicks < neededTicks) return;
+
+      // 最终二次校验：确保既未在生成，且草稿依然为空
+      if (isGenerating() || getComposerDraftText().trim().length > 0) return;
+
+      wakeup.delivering = true;
+      rememberHandledTaskId(wakeup.taskId);
+      clearPendingDraftWakeup();
+      try {
+        setPillStatus('草稿已空闲，自动补发唤醒...', '#10b981');
+        await insertPromptText(wakeup.prompt);
+        await clickSendOnce();
+        await completeTask(
+          wakeup.taskId,
+          'completed',
+          { result: { mode: 'auto_delivered_after_draft_cleared', turn_index: wakeup.task.turn_index } },
+          wakeup.slot
+        ).catch(() => null);
+        setPillStatus('已自动补发从端汇报', '#10b981');
+        showToast('🚀 检测到输入框已空闲，已自动顺滑补发从端汇报！', 'success');
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        setPillStatus('自动补发失败: ' + msg.slice(0, 18), '#ef4444');
+        await completeTask(wakeup.taskId, 'failed', { error: msg }, wakeup.slot).catch(() => null);
+      }
+    }, 1000);
+  }
+
+  // -------------------------------------------------------------------------
+  // 任务执行器（兼容 Solo 单兵全部任务 + Harness 主从避让唤醒）
   // -------------------------------------------------------------------------
   let taskRunning = false;
 
-  async function runUploadMediaTask(task) {
+  async function runUploadMediaTask(task, slot = activeSlot) {
+    const taskId = task.task_id || task.id;
     setPillStatus('等待回合结束...', '#f59e0b');
     const waitGenStart = Date.now();
     while (isGenerating() && Date.now() - waitGenStart < 120000) {
@@ -683,7 +1471,7 @@
     setPillStatus(`拉取 ${task.files.length} 个文件...`, '#3b82f6');
     const fileObjs = [];
     for (const spec of task.files) {
-      const buf = await mcpDownloadBuffer(`/bridge/file/${encodeURIComponent(task.task_id)}/${spec.index}`);
+      const buf = await mcpDownloadBuffer(`/bridge/file/${encodeURIComponent(taskId)}/${spec.index}`, slot);
       fileObjs.push(new File([buf], spec.name, { type: spec.mime || 'application/octet-stream' }));
     }
 
@@ -704,16 +1492,17 @@
       await clickSendOnce();
     }
 
-    await mcpJson('POST', '/bridge/task_result', {
-      task_id: task.task_id,
-      status: 'completed',
-      conversation_id: getConversationId(),
-      result: { uploaded_count: fileObjs.length, auto_send: task.auto_send !== false },
-    });
+    await completeTask(
+      taskId,
+      'completed',
+      { result: { uploaded_count: fileObjs.length, auto_send: task.auto_send !== false } },
+      slot
+    );
     setPillStatus('上传并发送完成', '#10b981');
   }
 
-  async function runSaveMediaTask(task) {
+  async function runSaveMediaTask(task, slot = activeSlot) {
+    const taskId = task.task_id || task.id;
     const taskStartedAt = Date.now();
     setPillStatus('等待回合停稳...', '#f59e0b');
     const waitStop0 = Date.now();
@@ -734,7 +1523,6 @@
       minRespIndex = prevCount;
       await clickSendOnce();
 
-      // 等待新回复开始并完成
       const startWait = Date.now();
       while (Date.now() - startWait < 30000) {
         if (isGenerating() || document.querySelectorAll('model-response').length > prevCount) break;
@@ -767,7 +1555,7 @@
       const c = candidates[i];
       const { buf, mime } = await fetchMediaBytes(c, task.target_path || '');
       if (!buf || buf.byteLength === 0) continue;
-      const up = await mcpUploadArtifact(task.task_id, i, c.nameHint, mime, buf);
+      const up = await mcpUploadArtifact(taskId, i, c.nameHint, mime, buf, slot);
       if (up && up.saved) saved.push(up.saved);
     }
 
@@ -775,12 +1563,7 @@
       throw new Error('产物下载字节为空');
     }
 
-    await mcpJson('POST', '/bridge/task_result', {
-      task_id: task.task_id,
-      status: 'completed',
-      conversation_id: getConversationId(),
-      result: { saved_files: saved },
-    });
+    await completeTask(taskId, 'completed', { result: { saved_files: saved } }, slot);
     setPillStatus(`已保存 ${saved.length} 个文件`, '#10b981');
   }
 
@@ -796,7 +1579,7 @@
 
   function showContinueChip(turnLabel, remainingSec, onCancel) {
     removeContinueChip();
-    if (!document.body) return;
+    if (!document.body) return null;
     const chip = document.createElement('div');
     chip.id = 'pc-work-mcp-continue-chip';
     Object.assign(chip.style, {
@@ -817,7 +1600,7 @@
       boxShadow: '0 4px 14px rgba(0,0,0,0.45)',
     });
     const txt = document.createElement('span');
-    txt.textContent = `⏳ 自动续跑 ${turnLabel} (${remainingSec}s)`;
+    txt.textContent = `⏳ 唤醒倒计时 ${turnLabel} (${remainingSec}s)`;
     const btn = document.createElement('button');
     btn.textContent = '⏸ 暂停取消';
     Object.assign(btn.style, {
@@ -841,96 +1624,216 @@
     return txt;
   }
 
-  async function runContinueTurnTask(task) {
-    activeContinueCancelled = false;
-    const turnLabel = `#${task.turn_index || 1}/${task.max_auto_turns || 5}`;
-    setPillStatus(`续跑准备 ${turnLabel}...`, '#f59e0b');
+  const SESSION_KEY_REMOTE_SYNC_WAKEUP = 'pc_mcp_remote_sync_wakeup_v1';
 
+  // 检查当前网页原生对话区域（排除油猴自身浮标/通知/面板）是否已包含指定工单 tag。
+  // 当主人在外出时用手机打开【同一个 Gemini 会话】派单，家里电脑浏览器的 DOM 停留在出门前的旧轮次，
+  // 此时网页原生聊天流中找不到新签发的 tag -> 触发自动 reload 同步云端最新对话后再填入汇报发送，防止基于旧轮次分叉！
+  function pageConversationContainsTag(tag) {
+    const needle = String(tag || '').trim();
+    if (!needle || !document.body) return true;
+    const mainRoot =
+      document.querySelector('main') ||
+      document.querySelector('chat-window') ||
+      document.querySelector('[role="main"]');
+    if (mainRoot && !String(mainRoot.id || '').startsWith('pc-')) {
+      return String(mainRoot.innerText || mainRoot.textContent || '').includes(needle);
+    }
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        let el = node.parentElement;
+        while (el) {
+          const eid = String(el.id || '');
+          if (eid.startsWith('pc-work-mcp-') || eid.startsWith('pc-mcp-')) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          el = el.parentElement;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let cur;
+    while ((cur = walker.nextNode())) {
+      if (cur.nodeValue && cur.nodeValue.includes(needle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function runContinueTurnTask(task, slot = activeSlot, opts = {}) {
+    const taskId = String(task.task_id || task.id || '');
+    const targetSlot = normalizeSlot(slot);
+    const isHarnessTask =
+      targetSlot === 'harness' || Boolean(task.harness_meta && Object.keys(task.harness_meta).length > 0);
+
+    activeContinueCancelled = false;
+    const meta = task.harness_meta || {};
+    const turnLabel = meta.tag
+      ? `${meta.tag}${meta.round ? `·R${meta.round}` : ''}`
+      : `#${task.turn_index || 1}/${task.max_auto_turns || 5}`;
+
+    setPillStatus(`唤醒等待停稳 ${turnLabel}...`, '#f59e0b');
+
+    // 1) 等待当前模型生成彻底结束
     const waitGenStart = Date.now();
-    while (isGenerating() && Date.now() - waitGenStart < 120000) {
+    while (isGenerating() && Date.now() - waitGenStart < 180000) {
       if (activeContinueCancelled) break;
       await sleep(300);
     }
 
-    const baseDelay = Math.max(5, Number(task.delay_sec || 8));
-    const jitter = Math.floor(Math.random() * (Math.max(0, Number(task.jitter_max_sec || 3)) + 1));
+    // 2) 生成后冷却窗口：主从唤醒默认保证至少 3000ms 冷却窗口；单兵续跑保留原配置步进与抖动
+    const minCooldownSec = isHarnessTask ? 3 : 5;
+    const defaultDelaySec = isHarnessTask ? 3 : 8;
+    const defaultJitterSec = isHarnessTask ? 0 : 3;
+    const baseDelay = Math.max(
+      minCooldownSec,
+      Number(task.delay_sec !== undefined && task.delay_sec !== null ? task.delay_sec : defaultDelaySec)
+    );
+    const jitterMax = Math.max(
+      0,
+      Number(task.jitter_max_sec !== undefined && task.jitter_max_sec !== null ? task.jitter_max_sec : defaultJitterSec)
+    );
+    const jitter = jitterMax > 0 ? Math.floor(Math.random() * (jitterMax + 1)) : 0;
     const totalWaitSec = baseDelay + jitter;
 
     const doCancel = async () => {
       activeContinueCancelled = true;
-      try {
-        await mcpJson('POST', '/bridge/task_plan', {
-          action: 'stop',
-          conversation_id: getConversationId(),
-          tab_id: TAB_ID,
-          reason: 'cancelled_by_user_chip',
-        });
-      } catch {}
+      if (targetSlot === 'solo') {
+        try {
+          await mcpJsonForSlot('solo', 'POST', '/bridge/task_plan', {
+            action: 'stop',
+            conversation_id: getConversationId(),
+            tab_id: TAB_ID,
+            reason: 'cancelled_by_user_chip',
+          });
+        } catch {}
+      }
     };
 
     const txtEl = showContinueChip(turnLabel, totalWaitSec, doCancel);
     const waitDeadline = Date.now() + totalWaitSec * 1000;
     try {
       while (Date.now() < waitDeadline) {
-        if (activeContinueCancelled || (currentTaskPlan && currentTaskPlan.status === 'stopped')) {
-          await mcpJson('POST', '/bridge/task_result', {
-            task_id: task.task_id,
-            status: 'cancelled',
-            conversation_id: getConversationId(),
-            error: 'cancelled_by_user',
-          });
-          setPillStatus('已暂停自动续跑', '#71717a');
+        if (
+          activeContinueCancelled ||
+          (targetSlot === 'solo' && currentTaskPlan && currentTaskPlan.status === 'stopped')
+        ) {
+          await completeTask(taskId, 'cancelled', { error: 'cancelled_by_user' }, targetSlot);
+          setPillStatus('已取消自动唤醒', '#71717a');
           return;
         }
         const rem = Math.max(1, Math.ceil((waitDeadline - Date.now()) / 1000));
-        if (txtEl) txtEl.textContent = `⏳ 自动续跑 ${turnLabel} (${rem}s)`;
-        setPillStatus(`续跑 ${turnLabel} (${rem}s)`, '#3b82f6');
-        await sleep(350);
+        if (txtEl) txtEl.textContent = `⏳ 唤醒冷却 ${turnLabel} (${rem}s)`;
+        setPillStatus(`唤醒 ${turnLabel} (${rem}s)`, '#3b82f6');
+        await sleep(300);
       }
 
-      // 再次检查生成状态与服务端计划状态，避免竞态
-      if (activeContinueCancelled || isGenerating()) {
-        throw new Error(activeContinueCancelled ? 'cancelled_by_user' : 'browser_still_generating');
-      }
-      const latestPlanResp = await mcpJson('POST', '/bridge/task_plan', {
-        action: 'get',
-        conversation_id: getConversationId(),
-        tab_id: TAB_ID,
-      }).catch(() => null);
-      if (latestPlanResp && latestPlanResp.plan && ['stopped', 'completed', 'paused'].includes(latestPlanResp.plan.status)) {
-        await mcpJson('POST', '/bridge/task_result', {
-          task_id: task.task_id,
-          status: 'cancelled',
-          conversation_id: getConversationId(),
-          error: `plan_${latestPlanResp.plan.status}`,
-        });
-        setPillStatus('续跑已取消', '#71717a');
+      if (activeContinueCancelled) {
+        await completeTask(taskId, 'cancelled', { error: 'cancelled_by_user' }, targetSlot);
+        setPillStatus('已取消自动唤醒', '#71717a');
         return;
       }
 
-      setPillStatus(`唤醒续跑 ${turnLabel}...`, '#10b981');
+      // 冷却完再次确认未在生成；若恰巧在冷却期内又触发了生成，补等停稳并保证 3000ms 冷却！
+      if (isGenerating()) {
+        setPillStatus(`等待生成结束 ${turnLabel}...`, '#f59e0b');
+        await waitUntilGenerationSettled(3000, 120000);
+        if (activeContinueCancelled || isGenerating()) {
+          throw new Error(activeContinueCancelled ? 'cancelled_by_user' : 'browser_still_generating');
+        }
+      }
+
+      if (targetSlot === 'solo') {
+        const latestPlanResp = await mcpJsonForSlot('solo', 'POST', '/bridge/task_plan', {
+          action: 'get',
+          conversation_id: getConversationId(),
+          tab_id: TAB_ID,
+        }).catch(() => null);
+        if (
+          latestPlanResp &&
+          latestPlanResp.plan &&
+          ['stopped', 'completed', 'paused'].includes(latestPlanResp.plan.status)
+        ) {
+          await completeTask(taskId, 'cancelled', { error: `plan_${latestPlanResp.plan.status}` }, targetSlot);
+          setPillStatus('续跑已取消', '#71717a');
+          return;
+        }
+      }
+
+      // 3) 核心防吞字检查：读取 Gemini 输入框当前手敲草稿！
+      const draftText = getComposerDraftText();
+      if (draftText.trim().length > 0) {
+        // 输入框非空：严禁清空或覆盖用户手敲草稿，转入礼貌避让锁挂起卡片！
+        removeContinueChip();
+        deferWakeupForDraft(task, targetSlot);
+        return;
+      }
+
+      // 3.5) 跨设备远程会话自动刷新同步（人在外面用手机聊同一个会话时防旧 DOM 分叉）：
+      // 若当前为主从工单唤醒、输入框无草稿、URL 已绑定具体会话，但本页聊天记录中尚无该工单 tag，
+      // 说明派单轮次发生在手机/其他设备上，本机标签页 DOM 落后于云端最新历史 -> 暂存任务并自动刷新一次拉齐对话树！
+      const currentCid = getConversationId();
+      if (
+        isHarnessTask &&
+        !opts.afterRemoteReload &&
+        meta.tag &&
+        currentCid &&
+        !pageConversationContainsTag(meta.tag)
+      ) {
+        try {
+          sessionStorage.setItem(
+            SESSION_KEY_REMOTE_SYNC_WAKEUP,
+            JSON.stringify({
+              task,
+              targetSlot,
+              cid: currentCid,
+              savedAt: Date.now(),
+            })
+          );
+          setPillStatus(`🔄 同步远端会话 ${meta.tag}...`, '#3b82f6');
+          showToast(
+            `🔄 检测到远端设备在当前会话派发了 ${meta.tag}，正在自动刷新同步最新对话记录后再填入汇报...`,
+            'info',
+            3000
+          );
+          await sleep(250);
+          location.reload();
+          return;
+        } catch {
+          // 若浏览器禁用 sessionStorage，则退回直接在当前页继续填入发送
+        }
+      }
+
+      // 4) 输入框为空：顺滑填入唤醒消息、点击发送并结单
+      rememberHandledTaskId(taskId);
+      setPillStatus(`自动填入唤醒 ${turnLabel}...`, '#10b981');
       await insertPromptText(task.prompt);
       await clickSendOnce();
 
-      await mcpJson('POST', '/bridge/task_result', {
-        task_id: task.task_id,
-        status: 'completed',
-        conversation_id: getConversationId(),
-        result: { turn_index: task.turn_index, sent_chars: (task.prompt || '').length },
-      });
-      setPillStatus(`已续跑 ${turnLabel}`, '#10b981');
+      await completeTask(
+        taskId,
+        'completed',
+        { result: { turn_index: task.turn_index, sent_chars: (task.prompt || '').length } },
+        targetSlot
+      );
+      setPillStatus(`已唤醒 ${turnLabel}`, '#10b981');
     } finally {
       removeContinueChip();
     }
   }
 
   // -------------------------------------------------------------------------
-  // 心跳 & 轮询 & 权限状态同步 & URL 变更监听
+  // 心跳同步 & 槽位秒切 & L1 应急催审 & 轮询 & URL 变更监听
   // -------------------------------------------------------------------------
   let lastReportedCid = null;
   let lastReportedGen = null;
+  let lastSyncedCid = null;
+  let lastObservedCidForMemory = getConversationId();
+  let pendingFirstTurnSlotToRemember = null;
   let lastErrorMsg = '';
   let bridgeConnected = false;
+  let activeHarness = null;
   let currentPolicy = null;
   let currentRulesStatus = null;
   let currentWorkspace = null;
@@ -938,6 +1841,7 @@
   let activeApprovals = [];
   let activeIgnoreSuggestions = [];
   let refreshOpenModalIgnoredFn = null;
+  let refreshOpenModalHarnessFn = null;
 
   const PROFILE_SHORT = {
     ask: '询问',
@@ -966,8 +1870,119 @@
     { id: 'bridge_save', label: '桥接保存网页生成媒体' },
   ];
 
+  function resetSlotRuntimeState() {
+    bridgeConnected = false;
+    lastErrorMsg = '';
+    if (activeSlot !== 'harness') {
+      activeHarness = null;
+    }
+    if (activeSlot !== 'solo') {
+      currentPolicy = null;
+      currentRulesStatus = null;
+      currentWorkspace = null;
+      currentTaskPlan = null;
+      activeApprovals = [];
+      activeIgnoreSuggestions = [];
+      syncApprovalCards();
+    }
+  }
+
+  async function switchSlot(nextSlot, { manual = true, silentToast = false } = {}) {
+    const target = normalizeSlot(nextSlot);
+    const changed = target !== activeSlot;
+    activeSlot = target;
+    GM_setValue(KEY_ACTIVE_SLOT, target);
+
+    const cid = getConversationId();
+    if (manual && isSlotMemoryEnabled()) {
+      if (cid) {
+        rememberConversationSlot(cid, target);
+        pendingFirstTurnSlotToRemember = null;
+      } else {
+        // 首轮尚未生成 /app/<cid>，待异步捕获到新会话 ID 后自动记入映射表
+        pendingFirstTurnSlotToRemember = target;
+      }
+    }
+
+    if (changed) {
+      resetSlotRuntimeState();
+      updatePill();
+      if (!silentToast) {
+        showToast(
+          `已切换至 ${SLOT_META[target].panelTitle}${manual && cid && isSlotMemoryEnabled() ? '（已记住当前对话偏好）' : ''}`,
+          target === 'harness' ? 'warn' : 'info',
+          2400
+        );
+      }
+    }
+    await syncSession(true);
+    await pollTasksOnce();
+  }
+
+  function toggleSlotQuick() {
+    const next = activeSlot === 'solo' ? 'harness' : 'solo';
+    return switchSlot(next, { manual: true });
+  }
+
+  async function triggerNudgeAudit(note = '') {
+    if (activeSlot !== 'harness') {
+      await switchSlot('harness', { manual: true, silentToast: true });
+    }
+    if (!getToken()) {
+      showToast('请先配置 🎯 主从台 (:15673) 的本地 Token 后再催审。', 'warn');
+      openConfigModal();
+      return null;
+    }
+    const payload = {
+      tab_id: TAB_ID,
+      conversation_id: getConversationIdFromUrl() || lastSyncedCid || '',
+      url: location.href,
+    };
+    const nudgeTargetTag =
+      (activeHarness && (activeHarness.awaiting_approval_tag || activeHarness.tag)) ||
+      (activeHarness && Array.isArray(activeHarness.active_tags) && activeHarness.active_tags[0]) ||
+      '';
+    if (nudgeTargetTag) {
+      payload.tag = nudgeTargetTag;
+    }
+    if (note && String(note).trim()) {
+      payload.note = String(note).trim();
+    }
+    try {
+      setPillStatus('发送催审请求...', '#f59e0b');
+      const resp = await mcpJsonForSlot('harness', 'POST', '/bridge/nudge_audit', payload);
+      if (resp && Object.prototype.hasOwnProperty.call(resp, 'active_harness')) {
+        activeHarness = resp.active_harness || null;
+      }
+      const tagLabel = (activeHarness && activeHarness.tag) || (resp && resp.task && resp.task.harness_meta && resp.task.harness_meta.tag) || '';
+      setPillStatus('已入队催审唤醒', '#10b981');
+      showToast(
+        `🔔 已唤醒主控审计${tagLabel ? ` (${tagLabel})` : ''}！即将填入输入框（若您正输入草稿将自动避让）。`,
+        'success',
+        3800
+      );
+      setTimeout(() => pollTasksOnce(), 150);
+      return resp;
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      setPillStatus('催审失败: ' + msg.slice(0, 18), '#ef4444');
+      showToast('🔔 唤醒主控审计失败: ' + msg, 'error', 4200);
+      throw err;
+    }
+  }
+
   function handleBridgeMeta(resp) {
     if (!resp || typeof resp !== 'object') return;
+    if (activeSlot === 'harness') {
+      if (Object.prototype.hasOwnProperty.call(resp, 'active_harness')) {
+        activeHarness = resp.active_harness || null;
+      }
+      if (typeof refreshOpenModalHarnessFn === 'function') {
+        refreshOpenModalHarnessFn();
+      }
+      return;
+    }
+
     if (Object.prototype.hasOwnProperty.call(resp, 'effective_policy')) {
       currentPolicy = resp.effective_policy || null;
     }
@@ -992,55 +2007,110 @@
     syncApprovalCards();
   }
 
-  async function sendHeartbeat(force = false) {
-    const token = getToken();
+  async function syncSession(force = false) {
+    const slotAtCall = activeSlot;
+    const token = getSlotToken(slotAtCall);
     if (!token) {
-      bridgeConnected = false;
-      currentPolicy = null;
-      activeApprovals = [];
-      activeIgnoreSuggestions = [];
-      syncApprovalCards();
-      updatePill();
+      if (slotAtCall === activeSlot) {
+        bridgeConnected = false;
+        if (slotAtCall === 'solo') {
+          currentPolicy = null;
+          activeApprovals = [];
+          activeIgnoreSuggestions = [];
+          syncApprovalCards();
+        } else {
+          activeHarness = null;
+        }
+        updatePill();
+      }
       return;
     }
+
     const cid = getConversationId();
+    if (cid) {
+      lastSyncedCid = cid;
+      if (pendingFirstTurnSlotToRemember && isSlotMemoryEnabled()) {
+        rememberConversationSlot(cid, pendingFirstTurnSlotToRemember);
+        pendingFirstTurnSlotToRemember = null;
+      }
+    }
     const gen = isGenerating();
     if (!force && cid === lastReportedCid && gen === lastReportedGen) {
-      // still send periodic heartbeat from loop
+      // 保持周期性心跳上报
     }
     lastReportedCid = cid;
     lastReportedGen = gen;
+
+    const payload = {
+      tab_id: TAB_ID,
+      conversation_id: cid,
+      url: location.href,
+      title: document.title,
+      is_generating: gen,
+      focused: document.hasFocus(),
+    };
+
     try {
-      const resp = await mcpJson('POST', '/bridge/heartbeat', {
-        tab_id: TAB_ID,
-        conversation_id: cid,
-        url: location.href,
-        title: document.title,
-        is_generating: gen,
-        focused: document.hasFocus(),
-      });
+      let resp;
+      if (slotAtCall === 'harness') {
+        try {
+          resp = await mcpJsonForSlot('harness', 'POST', '/bridge/session', payload);
+        } catch (err) {
+          if (err && err.status === 404) {
+            resp = await mcpJsonForSlot('harness', 'POST', '/bridge/heartbeat', payload);
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        resp = await mcpJsonForSlot('solo', 'POST', '/bridge/heartbeat', payload);
+      }
+      if (slotAtCall !== activeSlot) return;
       bridgeConnected = true;
       lastErrorMsg = '';
       handleBridgeMeta(resp);
     } catch (err) {
+      if (slotAtCall !== activeSlot) return;
       bridgeConnected = false;
       lastErrorMsg = String(err && err.message ? err.message : err);
     }
     updatePill();
   }
 
+  // 兼容旧内部函数名
+  const sendHeartbeat = syncSession;
+
+  function normalizeActionsFromPoll(resp) {
+    if (!resp || typeof resp !== 'object') return [];
+    if (Array.isArray(resp.actions) && resp.actions.length > 0) {
+      return resp.actions;
+    }
+    if (Array.isArray(resp.tasks) && resp.tasks.length > 0) {
+      return resp.tasks.map((t) => ({
+        action: t.kind || t.type || 'continue_turn',
+        task: t,
+      }));
+    }
+    return [];
+  }
+
   async function pollTasksOnce() {
-    if (!getToken()) return;
+    const slotAtPoll = activeSlot;
+    if (!getSlotToken(slotAtPoll)) return;
     const cid = getConversationId();
+    if (cid) lastSyncedCid = cid;
+
     let resp;
     try {
       const qs = `tab_id=${encodeURIComponent(TAB_ID)}` + (cid ? `&conversation_id=${encodeURIComponent(cid)}` : '');
-      resp = await mcpJson('GET', `/bridge/tasks?${qs}`);
+      resp = await mcpJsonForSlot(slotAtPoll, 'GET', `/bridge/tasks?${qs}`);
+      if (slotAtPoll !== activeSlot) return;
       bridgeConnected = true;
       lastErrorMsg = '';
       handleBridgeMeta(resp);
       updatePill();
     } catch (err) {
+      if (slotAtPoll !== activeSlot) return;
       bridgeConnected = false;
       lastErrorMsg = String(err && err.message ? err.message : err);
       updatePill();
@@ -1048,12 +2118,12 @@
     }
 
     if (taskRunning) return;
-    const actions = (resp && resp.actions) || [];
+    const actions = normalizeActionsFromPoll(resp);
     if (actions.length === 0) return;
 
     const act = actions[0];
     if (act.action === 'open_conversation' && act.url) {
-      setPillStatus(`打开会话 ${act.conversation_id.slice(0, 8)}...`, '#3b82f6');
+      setPillStatus(`打开会话 ${(act.conversation_id || '').slice(0, 8)}...`, '#3b82f6');
       try {
         GM_openInTab(act.url, { active: true, insert: true });
       } catch {
@@ -1064,25 +2134,26 @@
 
     const task = act.task;
     if (!task) return;
+    const taskId = String(task.task_id || task.id || '');
+    if (taskId && (handledWakeupTaskIds.has(taskId) || (pendingDraftWakeup && pendingDraftWakeup.taskId === taskId))) {
+      return;
+    }
+
     taskRunning = true;
     try {
-      if (act.action === 'upload_media') {
-        await runUploadMediaTask(task);
-      } else if (act.action === 'save_media') {
-        await runSaveMediaTask(task);
-      } else if (act.action === 'continue_turn') {
-        await runContinueTurnTask(task);
+      const kind = act.action || task.kind || task.type;
+      if (kind === 'upload_media' || kind === 'upload_and_send') {
+        await runUploadMediaTask(task, slotAtPoll);
+      } else if (kind === 'save_media' || kind === 'download_latest_media') {
+        await runSaveMediaTask(task, slotAtPoll);
+      } else if (kind === 'continue_turn' || kind === 'worker_wake') {
+        await runContinueTurnTask(task, slotAtPoll);
       }
     } catch (err) {
       const msg = String(err && err.message ? err.message : err);
       setPillStatus('任务失败: ' + msg.slice(0, 20), '#ef4444');
       try {
-        await mcpJson('POST', '/bridge/task_result', {
-          task_id: task.task_id,
-          status: 'failed',
-          conversation_id: getConversationId(),
-          error: msg,
-        });
+        await completeTask(taskId, 'failed', { error: msg }, slotAtPoll);
       } catch {}
     } finally {
       taskRunning = false;
@@ -1095,8 +2166,32 @@
     const notify = () => {
       const cid = getConversationId();
       const gen = isGenerating();
+
+      // 按会话记忆槽位：检测到对话切换时，自动切回该会话上次绑定的槽位并立即 syncSession！
+      if (cid && cid !== lastObservedCidForMemory) {
+        const prevCid = lastObservedCidForMemory;
+        lastObservedCidForMemory = cid;
+        if (pendingFirstTurnSlotToRemember && !prevCid && isSlotMemoryEnabled()) {
+          rememberConversationSlot(cid, pendingFirstTurnSlotToRemember);
+          pendingFirstTurnSlotToRemember = null;
+        } else if (isSlotMemoryEnabled()) {
+          const remembered = getRememberedSlotForConversation(cid);
+          if (remembered && remembered !== activeSlot) {
+            showToast(
+              `🔄 已跟随对话记忆自动切换至 ${SLOT_META[remembered].panelTitle}`,
+              remembered === 'harness' ? 'warn' : 'info',
+              2400
+            );
+            switchSlot(remembered, { manual: false, silentToast: true });
+            return;
+          }
+        }
+      } else if (!cid && lastObservedCidForMemory) {
+        lastObservedCidForMemory = null;
+      }
+
       if (cid !== lastReportedCid || gen !== lastReportedGen) {
-        sendHeartbeat(true);
+        syncSession(true);
       }
     };
     const wrapHistory = (fnName) => {
@@ -1115,11 +2210,14 @@
   }
 
   // -------------------------------------------------------------------------
-  // 状态浮标与设置弹窗（纯 createElement，兼容 TrustedHTML）
+  // 状态浮标胶囊（支持一键秒切槽位 + 主从实时工单徽章 + L1 催审快捷按钮）
   // -------------------------------------------------------------------------
   let pillEl = null;
+  let slotBadgeEl = null;
+  let statusAreaEl = null;
   let dotEl = null;
   let labelEl = null;
+  let pillNudgeBtnEl = null;
   let customStatusText = '';
   let customStatusColor = '';
 
@@ -1138,52 +2236,240 @@
     }
   }
 
+  function formatActiveHarnessBadge(ah) {
+    if (!ah || typeof ah !== 'object') return '';
+    const st = String(ah.status || '').toLowerCase();
+    if (ah.awaiting_approval_tag || st === 'awaiting_approval') {
+      const urgentTag = ah.awaiting_approval_tag || ah.tag;
+      return urgentTag ? `🎯 ${urgentTag} 待拍板` : '🎯 待拍板';
+    }
+    const totalInBatch = Number(ah.total_in_batch) || 0;
+    const completedInBatch = Number(ah.completed_in_batch) || 0;
+    const activeCount = Number(ah.active_count) || 0;
+    if (totalInBatch > 1) {
+      const batchLabel = ah.batch_id || '并行';
+      return `🎯 ${batchLabel} (${completedInBatch}/${totalInBatch} 完成${activeCount ? ` · ${activeCount}运行中` : ''})`;
+    }
+    if (activeCount > 1) {
+      return `🎯 并行 ${activeCount} 单运行中`;
+    }
+    if (!ah.tag) return '';
+    const r = ah.round || 1;
+    if (st === 'running' || st === 'queued') {
+      return `🎯 ${ah.tag} · R${r}`;
+    }
+    if (st) {
+      return `🎯 ${ah.tag} · R${r} (${st})`;
+    }
+    return `🎯 ${ah.tag} · R${r}`;
+  }
+
   function updatePill() {
-    if (!pillEl || !dotEl || !labelEl) return;
+    if (!pillEl || !slotBadgeEl || !dotEl || !labelEl || !pillNudgeBtnEl) return;
+    const meta = SLOT_META[activeSlot];
     const token = getToken();
     const cid = getConversationId();
+
+    // 更新左侧槽位一键秒切徽章样式
+    slotBadgeEl.textContent = meta.shortBadge;
+    slotBadgeEl.style.background = meta.accentBg;
+    slotBadgeEl.style.borderColor = meta.accentBorder;
+    slotBadgeEl.style.color = activeSlot === 'harness' ? '#fde68a' : '#bfdbfe';
+
+    // 更新右侧 L1 应急催审快捷按钮显隐
+    if (activeSlot === 'harness') {
+      pillNudgeBtnEl.style.display = 'inline-flex';
+      const hasRunningTag = Boolean(
+        activeHarness &&
+        (activeHarness.tag ||
+          activeHarness.batch_id ||
+          Number(activeHarness.active_count) > 0 ||
+          activeHarness.awaiting_approval_tag)
+      );
+      pillNudgeBtnEl.style.borderColor = hasRunningTag ? 'rgba(251, 191, 36, 0.65)' : 'rgba(255, 255, 255, 0.18)';
+      pillNudgeBtnEl.style.color = hasRunningTag ? '#fde68a' : '#d4d4d8';
+    } else {
+      pillNudgeBtnEl.style.display = 'none';
+    }
+
     if (!token) {
       dotEl.style.background = '#f59e0b';
-      pillEl.style.borderColor = 'rgba(255,255,255,0.14)';
-      labelEl.textContent = 'MCP: 未设Token(点此配置)';
+      pillEl.style.borderColor = 'rgba(245, 158, 11, 0.5)';
+      labelEl.textContent = '未设Token(点此配置)';
       return;
     }
-    if (activeApprovals.length > 0) {
+
+    if (pendingDraftWakeup) {
       dotEl.style.background = '#f59e0b';
       pillEl.style.borderColor = '#f59e0b';
-      labelEl.textContent = `MCP ⚠ 待审批: ${activeApprovals[0].tool_name}`;
+      labelEl.textContent = '📦 草稿避让挂起中';
       return;
     }
-    pillEl.style.borderColor = 'rgba(255,255,255,0.14)';
+
+    if (activeSlot === 'solo' && activeApprovals.length > 0) {
+      dotEl.style.background = '#f59e0b';
+      pillEl.style.borderColor = '#f59e0b';
+      labelEl.textContent = `⚠ 待审批: ${activeApprovals[0].tool_name}`;
+      return;
+    }
+
+    pillEl.style.borderColor = activeSlot === 'harness'
+      ? 'rgba(245, 158, 11, 0.34)'
+      : 'rgba(59, 130, 246, 0.32)';
+
     if (customStatusText) {
-      dotEl.style.background = customStatusColor || '#3b82f6';
-      labelEl.textContent = `MCP: ${customStatusText}`;
+      dotEl.style.background = customStatusColor || meta.accent;
+      labelEl.textContent = customStatusText;
       return;
     }
-    if (bridgeConnected) {
-      const prof = (currentPolicy && currentPolicy.profile) || '';
-      const shortTier = PROFILE_SHORT[prof] || '';
-      dotEl.style.background = prof === 'deny' ? '#ef4444' : (prof === 'ask' ? '#f59e0b' : '#10b981');
-      const baseText = cid ? `MCP ● ${cid.slice(0, 8)}` : 'MCP ● 首轮待ID';
-      const wsLabel =
-        currentWorkspace && currentWorkspace.is_custom && currentWorkspace.label
-          ? String(currentWorkspace.label).slice(0, 12)
-          : '';
-      const parts = [baseText];
-      if (shortTier) parts.push(shortTier);
-      if (wsLabel) parts.push(`📁${wsLabel}`);
-      if (currentTaskPlan && currentTaskPlan.status === 'active') {
-        parts.push(`📋${currentTaskPlan.progress || ''}`);
-      }
-      labelEl.textContent = parts.join(' · ');
-    } else {
+
+    if (!bridgeConnected) {
       dotEl.style.background = '#ef4444';
-      labelEl.textContent = lastErrorMsg ? `MCP ○ 离线` : 'MCP ○ 连接中';
+      labelEl.textContent = lastErrorMsg ? '○ 离线(点此排查)' : '○ 连接中...';
+      return;
     }
+
+    if (activeSlot === 'harness') {
+      const harnessBadge = formatActiveHarnessBadge(activeHarness);
+      if (harnessBadge) {
+        const st = String((activeHarness && activeHarness.status) || '').toLowerCase();
+        const isUrgent = st === 'awaiting_approval' || Boolean(activeHarness && activeHarness.awaiting_approval_tag);
+        dotEl.style.background = isUrgent ? '#f59e0b' : '#10b981';
+        if (isUrgent) {
+          pillEl.style.borderColor = '#f59e0b';
+        }
+        labelEl.textContent = harnessBadge;
+      } else {
+        dotEl.style.background = '#10b981';
+        labelEl.textContent = cid ? `● ${cid.slice(0, 8)} · 待命` : '● 首轮待ID';
+      }
+      return;
+    }
+
+    // solo 单兵工作台显示逻辑
+    const prof = (currentPolicy && currentPolicy.profile) || '';
+    const shortTier = PROFILE_SHORT[prof] || '';
+    dotEl.style.background = prof === 'deny' ? '#ef4444' : (prof === 'ask' ? '#f59e0b' : '#10b981');
+    const baseText = cid ? `● ${cid.slice(0, 8)}` : '● 首轮待ID';
+    const wsLabel =
+      currentWorkspace && currentWorkspace.is_custom && currentWorkspace.label
+        ? String(currentWorkspace.label).slice(0, 12)
+        : '';
+    const parts = [baseText];
+    if (shortTier) parts.push(shortTier);
+    if (wsLabel) parts.push(`📁${wsLabel}`);
+    if (currentTaskPlan && currentTaskPlan.status === 'active') {
+      parts.push(`📋${currentTaskPlan.progress || ''}`);
+    }
+    labelEl.textContent = parts.join(' · ');
+  }
+
+  function ensurePill() {
+    if (pillEl || !document.body) return;
+    pillEl = document.createElement('div');
+    pillEl.id = 'pc-mcp-dual-pill';
+    Object.assign(pillEl.style, {
+      position: 'fixed',
+      bottom: '10px',
+      right: '16px',
+      zIndex: '99999',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '4px 6px',
+      borderRadius: '999px',
+      background: 'rgba(24, 24, 27, 0.90)',
+      color: '#e4e4e7',
+      border: '1px solid rgba(255,255,255,0.16)',
+      fontSize: '12px',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+      boxShadow: '0 3px 14px rgba(0,0,0,0.42)',
+      userSelect: 'none',
+      backdropFilter: 'blur(6px)',
+    });
+
+    slotBadgeEl = document.createElement('button');
+    slotBadgeEl.type = 'button';
+    slotBadgeEl.title = '点击一键秒切槽位：🛠 Gemini-Windows-Mcp 单兵台(:15672) ↔ 🎯 Web2Pc-Harness 主从台(:15673)';
+    Object.assign(slotBadgeEl.style, {
+      padding: '2px 8px',
+      borderRadius: '999px',
+      border: '1px solid rgba(96, 165, 250, 0.55)',
+      background: 'rgba(37, 99, 235, 0.22)',
+      color: '#bfdbfe',
+      fontSize: '11.5px',
+      fontWeight: '700',
+      cursor: 'pointer',
+      lineHeight: '1.4',
+    });
+    slotBadgeEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleSlotQuick();
+    });
+
+    statusAreaEl = document.createElement('div');
+    statusAreaEl.title = '点击打开 Gemini Local MCP Bridge 双独立后端连接与权限设置面板';
+    Object.assign(statusAreaEl.style, {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '1px 5px',
+      cursor: 'pointer',
+    });
+    statusAreaEl.addEventListener('click', openConfigModal);
+
+    dotEl = document.createElement('span');
+    Object.assign(dotEl.style, {
+      width: '8px',
+      height: '8px',
+      borderRadius: '50%',
+      display: 'inline-block',
+      background: '#9ca3af',
+      flexShrink: '0',
+    });
+
+    labelEl = document.createElement('span');
+    labelEl.textContent = 'MCP';
+
+    statusAreaEl.appendChild(dotEl);
+    statusAreaEl.appendChild(labelEl);
+
+    pillNudgeBtnEl = document.createElement('button');
+    pillNudgeBtnEl.type = 'button';
+    pillNudgeBtnEl.textContent = '🔔 催审';
+    pillNudgeBtnEl.title = 'L1 应急：通知主控本地修改已完工，立即触发客观增量 Diff 审计 (POST /bridge/nudge_audit)';
+    Object.assign(pillNudgeBtnEl.style, {
+      display: 'none',
+      alignItems: 'center',
+      padding: '2px 8px',
+      borderRadius: '999px',
+      border: '1px solid rgba(251, 191, 36, 0.55)',
+      background: 'rgba(217, 119, 6, 0.20)',
+      color: '#fde68a',
+      fontSize: '11px',
+      fontWeight: '600',
+      cursor: 'pointer',
+      lineHeight: '1.4',
+    });
+    pillNudgeBtnEl.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      pillNudgeBtnEl.disabled = true;
+      try {
+        await triggerNudgeAudit();
+      } catch {} finally {
+        pillNudgeBtnEl.disabled = false;
+      }
+    });
+
+    pillEl.appendChild(slotBadgeEl);
+    pillEl.appendChild(statusAreaEl);
+    pillEl.appendChild(pillNudgeBtnEl);
+    document.body.appendChild(pillEl);
+    updatePill();
   }
 
   // -------------------------------------------------------------------------
-  // 本地桥接审批弹窗（Shadow DOM 隔离，不由会话内 Agent 或页面 CSS 干扰）
+  // 本地桥接审批弹窗（Solo 单兵模式：Shadow DOM 隔离，100% 保留原有能力）
   // -------------------------------------------------------------------------
   let approvalHost = null;
   let approvalRoot = null;
@@ -1193,7 +2479,7 @@
 
   async function submitApprovalDecision(approvalId, payload) {
     try {
-      await mcpJson('POST', '/bridge/permissions/decision', {
+      await mcpJsonForSlot('solo', 'POST', '/bridge/permissions/decision', {
         approval_id: approvalId,
         conversation_id: getConversationId(),
         tab_id: TAB_ID,
@@ -1204,12 +2490,12 @@
     }
     activeApprovals = activeApprovals.filter((a) => a.approval_id !== approvalId);
     syncApprovalCards();
-    await sendHeartbeat(true);
+    await syncSession(true);
   }
 
   async function submitIgnoreDecision(suggestionId, decision, dirs) {
     try {
-      const snap = await mcpJson('POST', '/bridge/ignored_dirs/decision', {
+      const snap = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs/decision', {
         suggestion_id: suggestionId,
         decision,
         dirs,
@@ -1225,10 +2511,25 @@
     }
     activeIgnoreSuggestions = activeIgnoreSuggestions.filter((s) => s.suggestion_id !== suggestionId);
     syncApprovalCards();
-    await sendHeartbeat(true);
+    await syncSession(true);
   }
 
   function syncApprovalCards() {
+    if (activeSlot !== 'solo') {
+      if (approvalHost) {
+        approvalHost.remove();
+        approvalHost = null;
+        approvalRoot = null;
+      }
+      approvalSig = '';
+      if (approvalTickTimer) {
+        clearInterval(approvalTickTimer);
+        approvalTickTimer = null;
+      }
+      approvalDeadlines.clear();
+      return;
+    }
+
     const readySuggestions = !isGenerating() ? (activeIgnoreSuggestions || []) : [];
     const hasApprovals = activeApprovals && activeApprovals.length > 0;
     const hasSuggestions = readySuggestions.length > 0;
@@ -1262,7 +2563,7 @@
       approvalHost.id = 'pc-work-mcp-approval-host';
       Object.assign(approvalHost.style, {
         position: 'fixed',
-        bottom: '46px',
+        bottom: '50px',
         right: '16px',
         zIndex: '100001',
         maxWidth: '410px',
@@ -1465,12 +2766,12 @@
           color: '#d4d4d8',
           fontSize: '11px',
           wordBreak: 'break-all',
+          whiteSpace: 'pre-line',
         });
         const parts = [];
         if (sug.workspace_dir) parts.push(`工作区: ${sug.workspace_dir}`);
         if (sug.reason) parts.push(`原因: ${sug.reason}`);
         sub.textContent = parts.join('\n');
-        sub.style.whiteSpace = 'pre-line';
         card.appendChild(sub);
       }
 
@@ -1573,48 +2874,9 @@
     }
   }
 
-  function ensurePill() {
-    if (pillEl || !document.body) return;
-    pillEl = document.createElement('div');
-    Object.assign(pillEl.style, {
-      position: 'fixed',
-      bottom: '10px',
-      right: '16px',
-      zIndex: '99999',
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: '6px',
-      padding: '5px 10px',
-      borderRadius: '999px',
-      background: 'rgba(24, 24, 27, 0.86)',
-      color: '#e4e4e7',
-      border: '1px solid rgba(255,255,255,0.14)',
-      fontSize: '12px',
-      fontFamily: 'system-ui, sans-serif',
-      cursor: 'pointer',
-      boxShadow: '0 2px 10px rgba(0,0,0,0.35)',
-      userSelect: 'none',
-    });
-
-    dotEl = document.createElement('span');
-    Object.assign(dotEl.style, {
-      width: '8px',
-      height: '8px',
-      borderRadius: '50%',
-      display: 'inline-block',
-      background: '#9ca3af',
-    });
-
-    labelEl = document.createElement('span');
-    labelEl.textContent = 'MCP';
-
-    pillEl.appendChild(dotEl);
-    pillEl.appendChild(labelEl);
-    pillEl.addEventListener('click', openConfigModal);
-    document.body.appendChild(pillEl);
-    updatePill();
-  }
-
+  // -------------------------------------------------------------------------
+  // 双槽位综合设置面板（纯 createElement，兼容 TrustedHTML）
+  // -------------------------------------------------------------------------
   function openConfigModal() {
     const existing = document.getElementById('pc-work-mcp-modal');
     if (existing) existing.remove();
@@ -1624,8 +2886,8 @@
     Object.assign(overlay.style, {
       position: 'fixed',
       inset: '0',
-      zIndex: '100000',
-      background: 'rgba(0,0,0,0.6)',
+      zIndex: '100002',
+      background: 'rgba(0,0,0,0.62)',
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
@@ -1633,7 +2895,7 @@
 
     const card = document.createElement('div');
     Object.assign(card.style, {
-      width: '560px',
+      width: '590px',
       maxWidth: '94vw',
       maxHeight: '88vh',
       overflowY: 'auto',
@@ -1642,18 +2904,139 @@
       border: '1px solid #3f3f46',
       borderRadius: '12px',
       padding: '18px',
-      fontFamily: 'system-ui, sans-serif',
-      boxShadow: '0 12px 32px rgba(0,0,0,0.55)',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+      boxShadow: '0 14px 36px rgba(0,0,0,0.6)',
     });
 
     const cid = getConversationId();
     const h3 = document.createElement('h3');
-    h3.textContent = 'pc-work-mcp 本地桥 · 会话权限与连接设置';
-    Object.assign(h3.style, { margin: '0 0 8px 0', fontSize: '16px' });
+    h3.textContent = 'Gemini Local MCP Bridge v2.1 · 双独立后端桥接控制台';
+    Object.assign(h3.style, { margin: '0 0 6px 0', fontSize: '16px' });
 
     const info = document.createElement('div');
-    info.textContent = `当前会话: ${cid ? `https://gemini.google.com/app/${cid}` : '(首轮暂无链接 ID，授权后会在首轮结束自动转绑)'} | Tab: ${TAB_ID}`;
-    Object.assign(info.style, { fontSize: '12px', color: '#93c5fd', marginBottom: '12px', wordBreak: 'break-all' });
+    info.textContent = `当前会话: ${cid ? `https://gemini.google.com/app/${cid}` : '(首轮暂无链接 ID，将在首轮生成后自动捕获同步)'} | Tab: ${TAB_ID}`;
+    Object.assign(info.style, { fontSize: '12px', color: '#93c5fd', marginBottom: '10px', wordBreak: 'break-all' });
+
+    const repoBanner = document.createElement('div');
+    Object.assign(repoBanner.style, {
+      background: 'rgba(24, 24, 27, 0.95)',
+      border: '1px solid #3f3f46',
+      borderRadius: '8px',
+      padding: '8px 10px',
+      marginBottom: '10px',
+      fontSize: '11.5px',
+      lineHeight: '1.55',
+      color: '#d4d4d8',
+    });
+    const repoNote = document.createElement('div');
+    repoNote.textContent = '📌 架构边界说明：以下两个槽位对应两个功能定位不同、物理分立的独立开源项目（后端绝不合并，避免主控越权改代码及云端网关工具缓存串扰）：';
+    Object.assign(repoNote.style, { marginBottom: '5px', color: '#e4e4e7' });
+    const repoLinksRow = document.createElement('div');
+    Object.assign(repoLinksRow.style, { display: 'flex', flexWrap: 'wrap', gap: '12px' });
+    const mkRepoLink = (label, href, color) => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = label;
+      Object.assign(a.style, { color, textDecoration: 'underline', fontWeight: '600' });
+      return a;
+    };
+    repoLinksRow.appendChild(mkRepoLink('🛠 单兵工作台底座：Gemini-Windows-Mcp (:15672) ↗', SOLO_REPO_URL, '#60a5fa'));
+    repoLinksRow.appendChild(mkRepoLink('🎯 主从编排调度台：Web2Pc-Harness (:15673) ↗', HARNESS_REPO_URL, '#fbbf24'));
+    repoBanner.appendChild(repoNote);
+    repoBanner.appendChild(repoLinksRow);
+    card.appendChild(repoBanner);
+
+    // --- 顶栏：双槽位一键秒切器 & 按会话记忆开关 ---
+    const slotSwitchBar = document.createElement('div');
+    Object.assign(slotSwitchBar.style, {
+      background: '#111214',
+      border: '1px solid #2e2e34',
+      borderRadius: '10px',
+      padding: '10px',
+      marginBottom: '12px',
+    });
+
+    const slotBtnsRow = document.createElement('div');
+    Object.assign(slotBtnsRow.style, {
+      display: 'grid',
+      gridTemplateColumns: '1fr 1fr',
+      gap: '8px',
+      marginBottom: '8px',
+    });
+
+    const mkSlotTabBtn = (slotId) => {
+      const m = SLOT_META[slotId];
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = m.panelTitle;
+      Object.assign(b.style, {
+        padding: '8px 12px',
+        borderRadius: '8px',
+        border: '1px solid #3f3f46',
+        fontSize: '13px',
+        fontWeight: '700',
+        cursor: 'pointer',
+        transition: 'all 0.15s ease',
+      });
+      return b;
+    };
+
+    const btnTabSolo = mkSlotTabBtn('solo');
+    const btnTabHarness = mkSlotTabBtn('harness');
+    slotBtnsRow.appendChild(btnTabSolo);
+    slotBtnsRow.appendChild(btnTabHarness);
+
+    const slotMemRow = document.createElement('div');
+    Object.assign(slotMemRow.style, {
+      display: 'flex',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      gap: '8px',
+      fontSize: '12px',
+      color: '#d4d4d8',
+    });
+    const slotMemLbl = document.createElement('label');
+    Object.assign(slotMemLbl.style, { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' });
+    const chkSlotMem = document.createElement('input');
+    chkSlotMem.type = 'checkbox';
+    chkSlotMem.checked = isSlotMemoryEnabled();
+    const slotMemTxt = document.createElement('span');
+    slotMemTxt.textContent = '按会话记忆槽位（切换对话自动切回对应后端，最多保留最近 80 个会话）';
+    slotMemLbl.appendChild(chkSlotMem);
+    slotMemLbl.appendChild(slotMemTxt);
+
+    const btnClearSlotMem = document.createElement('button');
+    btnClearSlotMem.type = 'button';
+    btnClearSlotMem.textContent = '清空记忆';
+    Object.assign(btnClearSlotMem.style, {
+      padding: '3px 8px',
+      borderRadius: '5px',
+      border: '1px solid #52525b',
+      background: 'transparent',
+      color: '#a1a1aa',
+      fontSize: '11px',
+      cursor: 'pointer',
+      whiteSpace: 'nowrap',
+    });
+
+    chkSlotMem.addEventListener('change', () => {
+      setSlotMemoryEnabled(chkSlotMem.checked);
+      if (chkSlotMem.checked && cid) {
+        rememberConversationSlot(cid, activeSlot);
+      }
+      showToast(chkSlotMem.checked ? '已开启按会话自动记忆槽位' : '已关闭按会话记忆槽位', 'info', 2000);
+    });
+    btnClearSlotMem.addEventListener('click', () => {
+      saveConvSlotEntries([]);
+      showToast('已清空所有会话的槽位绑定记忆', 'info', 2000);
+    });
+
+    slotMemRow.appendChild(slotMemLbl);
+    slotMemRow.appendChild(btnClearSlotMem);
+    slotSwitchBar.appendChild(slotBtnsRow);
+    slotSwitchBar.appendChild(slotMemRow);
 
     const makeSectionTitle = (title) => {
       const s = document.createElement('div');
@@ -1668,6 +3051,168 @@
       });
       return s;
     };
+
+    const mkSmallBtn = (label, bg, border = 'none', color = '#ffffff') => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      Object.assign(b.style, {
+        padding: '5px 10px',
+        borderRadius: '6px',
+        border,
+        background: bg,
+        color,
+        fontSize: '12px',
+        cursor: 'pointer',
+      });
+      return b;
+    };
+
+    // --- 🎯 主从调度台实时状态与 L1 应急催审专区 ---
+    const harnessSectionWrap = document.createElement('div');
+    const harnessTitleEl = makeSectionTitle('🎯 主从调度台实时状态与 L1 应急催审 (:15673)');
+    const harnessBox = document.createElement('div');
+    Object.assign(harnessBox.style, {
+      background: '#161410',
+      border: '1px solid rgba(245, 158, 11, 0.45)',
+      borderRadius: '10px',
+      padding: '12px',
+      marginBottom: '10px',
+      fontSize: '12px',
+    });
+
+    const harnessLiveMsg = document.createElement('div');
+    Object.assign(harnessLiveMsg.style, {
+      color: '#fde68a',
+      lineHeight: '1.55',
+      marginBottom: '10px',
+      whiteSpace: 'pre-wrap',
+      wordBreak: 'break-word',
+    });
+
+    const inpNudgeNote = document.createElement('input');
+    inpNudgeNote.type = 'text';
+    inpNudgeNote.placeholder = '可选附言（如：我已在本地手动修好单测，请直接审计验收）';
+    Object.assign(inpNudgeNote.style, {
+      width: '100%',
+      boxSizing: 'border-box',
+      padding: '7px 8px',
+      borderRadius: '6px',
+      border: '1px solid #3f3f46',
+      background: '#18181b',
+      color: '#fafafa',
+      fontSize: '12px',
+      marginBottom: '8px',
+    });
+
+    const harnessBtnRow = document.createElement('div');
+    Object.assign(harnessBtnRow.style, { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' });
+    const btnModalNudge = mkSmallBtn('🔔 唤醒主控审计', '#d97706');
+    btnModalNudge.style.fontWeight = '700';
+    btnModalNudge.style.padding = '7px 14px';
+    const btnRefreshHarness = mkSmallBtn('🔄 刷新主从状态', '#27272a', '1px solid #52525b', '#e4e4e7');
+
+    harnessBtnRow.appendChild(btnModalNudge);
+    harnessBtnRow.appendChild(btnRefreshHarness);
+
+    harnessBox.appendChild(harnessLiveMsg);
+    harnessBox.appendChild(inpNudgeNote);
+    harnessBox.appendChild(harnessBtnRow);
+    harnessSectionWrap.appendChild(harnessTitleEl);
+    harnessSectionWrap.appendChild(harnessBox);
+
+    function renderHarnessStatusCard(bridgeSnap = null) {
+      if (!getSlotToken('harness')) {
+        harnessLiveMsg.textContent = '⚠️ 尚未填写 🎯 主从台 (:15673) 的本地 Token，请在下方连接配置区填入后保存测试。';
+        harnessLiveMsg.style.color = '#fca5a5';
+        return;
+      }
+      const ah = (bridgeSnap && bridgeSnap.active_harness !== undefined) ? bridgeSnap.active_harness : activeHarness;
+      const connStr = bridgeConnected ? '✅ 在线' : (lastErrorMsg ? `❌ 离线 (${lastErrorMsg})` : '⏳ 连接中');
+      const lines = [`桥接连接: ${connStr}`];
+      if (bridgeSnap && typeof bridgeSnap.connected_tabs === 'number') {
+        lines.push(`活跃浏览器标签页: ${bridgeSnap.connected_tabs}`);
+      }
+      const totalInBatch = ah ? (Number(ah.total_in_batch) || 0) : 0;
+      const completedInBatch = ah ? (Number(ah.completed_in_batch) || 0) : 0;
+      const activeCount = ah ? (Number(ah.active_count) || 0) : 0;
+      const activeTags = ah && Array.isArray(ah.active_tags) ? ah.active_tags.filter(Boolean) : [];
+      const hasBatchInfo = Boolean(
+        ah && (ah.batch_id || totalInBatch > 0 || activeCount > 0 || activeTags.length > 0 || ah.awaiting_approval_tag)
+      );
+      if (ah && (ah.tag || hasBatchInfo)) {
+        if (ah.tag) {
+          lines.push(`当前活跃工单: ${ah.tag} · Round ${ah.round || 1} · 状态 [${ah.status || 'running'}]`);
+        } else if (activeCount > 0) {
+          lines.push(`当前活跃工单: 并行 ${activeCount} 单运行中`);
+        }
+        if (ah.title) lines.push(`工单标题: ${ah.title}`);
+        if (ah.batch_id || totalInBatch > 0) {
+          const batchParts = [];
+          if (ah.batch_id) batchParts.push(`批次 ${ah.batch_id}`);
+          if (totalInBatch > 0) batchParts.push(`${completedInBatch}/${totalInBatch} 完成`);
+          if (activeCount > 0) batchParts.push(`${activeCount} 运行中`);
+          lines.push(`并行进度: ${batchParts.join(' · ')}`);
+        } else if (activeCount > 1) {
+          lines.push(`并发运行数: ${activeCount}`);
+        }
+        if (activeTags.length > 0) {
+          lines.push(`活跃工单列表: ${activeTags.join(', ')}`);
+        }
+        if (ah.awaiting_approval_tag) {
+          lines.push(`⚠️ 待拍板工单: ${ah.awaiting_approval_tag}`);
+        }
+        harnessLiveMsg.style.color = (ah.awaiting_approval_tag || ah.status === 'awaiting_approval') ? '#fbbf24' : '#fde68a';
+      } else {
+        lines.push('当前活跃工单: 暂无运行中工单（空闲待命）');
+        harnessLiveMsg.style.color = '#d4d4d8';
+      }
+      harnessLiveMsg.textContent = lines.join('\n');
+    }
+    refreshOpenModalHarnessFn = () => renderHarnessStatusCard();
+
+    btnModalNudge.addEventListener('click', async () => {
+      btnModalNudge.disabled = true;
+      try {
+        await triggerNudgeAudit(inpNudgeNote.value.trim());
+        inpNudgeNote.value = '';
+        renderHarnessStatusCard();
+      } catch {} finally {
+        btnModalNudge.disabled = false;
+      }
+    });
+
+    btnRefreshHarness.addEventListener('click', async () => {
+      btnRefreshHarness.disabled = true;
+      try {
+        await syncSession(true);
+        const snap = await mcpJsonForSlot('harness', 'GET', '/bridge/status').catch(() => null);
+        if (snap && snap.active_harness !== undefined) {
+          activeHarness = snap.active_harness;
+          updatePill();
+        }
+        renderHarnessStatusCard(snap);
+      } finally {
+        btnRefreshHarness.disabled = false;
+      }
+    });
+
+    // --- 🛠 单兵工作台专属容器（在 solo 槽位完整展开，在 harness 槽位清爽收起） ---
+    const soloOnlyWrap = document.createElement('div');
+    const soloCollapsedHint = document.createElement('div');
+    soloCollapsedHint.textContent =
+      'ℹ️ 当前处于「🎯 主从台 (:15673)」模式：Web 主控仅使用只读探针与主从编排工具，本地写文件与命令执行由独立 Worker 承担。若需调整单兵工作区目录、白名单或本地桥权限，点击上方「🛠 单兵台 (:15672)」即可秒切展开。';
+    Object.assign(soloCollapsedHint.style, {
+      background: '#111214',
+      border: '1px solid #27272a',
+      borderRadius: '8px',
+      padding: '10px',
+      fontSize: '11.5px',
+      color: '#a1a1aa',
+      lineHeight: '1.5',
+      marginBottom: '8px',
+      display: 'none',
+    });
 
     // --- Section 1: 当前会话权限管理 ---
     const permBox = document.createElement('div');
@@ -1703,6 +3248,7 @@
 
     for (const preset of PROFILE_PRESETS) {
       const b = document.createElement('button');
+      b.type = 'button';
       b.textContent = preset.label;
       Object.assign(b.style, {
         padding: '5px 10px',
@@ -1757,6 +3303,7 @@
     scopeLbl.appendChild(scopeTxt);
 
     const btnApplyPerm = document.createElement('button');
+    btnApplyPerm.type = 'button';
     btnApplyPerm.textContent = '保存当前会话权限';
     Object.assign(btnApplyPerm.style, {
       padding: '6px 12px',
@@ -1787,7 +3334,7 @@
       marginBottom: '8px',
     });
 
-    // --- Section 2.5: 当前窗口工作区目录（选择保存与会话绑定） ---
+    // --- Section 2.5: 当前窗口工作区目录 ---
     const wsBox = document.createElement('div');
     Object.assign(wsBox.style, {
       background: '#111214',
@@ -1810,6 +3357,7 @@
     Object.assign(wsCurrentMsg.style, { color: '#a1a1aa', lineHeight: '1.5', wordBreak: 'break-all', flex: '1' });
 
     const btnResetDefaultWs = document.createElement('button');
+    btnResetDefaultWs.type = 'button';
     btnResetDefaultWs.textContent = '恢复默认工作区';
     Object.assign(btnResetDefaultWs.style, {
       padding: '4px 9px',
@@ -1852,22 +3400,6 @@
 
     const wsBtnRow = document.createElement('div');
     Object.assign(wsBtnRow.style, { display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' });
-
-    const mkSmallBtn = (label, bg, border = 'none', color = '#ffffff') => {
-      const b = document.createElement('button');
-      b.textContent = label;
-      Object.assign(b.style, {
-        padding: '5px 10px',
-        borderRadius: '6px',
-        border,
-        background: bg,
-        color,
-        fontSize: '12px',
-        cursor: 'pointer',
-      });
-      return b;
-    };
-
     const btnPickFolder = mkSmallBtn('📂 本机选文件夹并绑定', '#059669');
     const btnAddSavedWs = mkSmallBtn('仅保存目录', '#27272a', '1px solid #52525b', '#e4e4e7');
     const btnBindWs = mkSmallBtn('保存并绑定当前会话', '#2563eb');
@@ -1923,7 +3455,6 @@
     planDivider.appendChild(btnStopPlan);
     wsBox.appendChild(planDivider);
 
-    // Gemini 官方配置入口：全局提示词、关联应用(MCP)与技能均在官方页面维护，避免脆性前端注入
     const geminiLinksDivider = document.createElement('div');
     Object.assign(geminiLinksDivider.style, {
       borderTop: '1px solid #27272a',
@@ -1962,7 +3493,7 @@
     }
     wsBox.appendChild(geminiLinksDivider);
 
-    // --- Section 2.6: 全局白名单目录（跨所有非禁止会话免授权自由读写） ---
+    // --- Section 2.6: 全局白名单目录 ---
     const wlBox = document.createElement('div');
     Object.assign(wlBox.style, {
       background: '#111214',
@@ -1971,7 +3502,6 @@
       marginBottom: '8px',
       fontSize: '12px',
     });
-
     const wlInfoMsg = document.createElement('div');
     wlInfoMsg.textContent =
       '填入此处的文件夹（如日记本、知识库）在所有未设为「禁止」的会话中均可直接自由读取/写入，无需每次开新对话重复授权，也不会触发工作区外弹窗（即时热生效）。';
@@ -2054,7 +3584,7 @@
     wlBox.appendChild(wlOptsRow);
     wlBox.appendChild(wlBtnRow);
 
-    // --- Section 2.7: 忽略检索目录（workspace.ignored_dirs，即时热生效） ---
+    // --- Section 2.7: 忽略检索目录 ---
     const ignBox = document.createElement('div');
     Object.assign(ignBox.style, {
       background: '#111214',
@@ -2112,7 +3642,7 @@
     ignBox.appendChild(inpIgnDir);
     ignBox.appendChild(ignBtnRow);
 
-    // 公网入口外网双栈 TCP 自检区（默认启动不卡死；配置好域名/反代后，在接入 Google MCP 前自己测通不通）
+    // --- 公网入口外网双栈 TCP 自检区 ---
     const pubBox = document.createElement('div');
     Object.assign(pubBox.style, {
       border: '1px solid #3f3f46',
@@ -2162,6 +3692,19 @@
     pubBox.appendChild(pubBtnRow);
     pubBox.appendChild(pubStatusMsg);
 
+    soloOnlyWrap.appendChild(makeSectionTitle('当前窗口工作区目录（独立切换与规则同步）'));
+    soloOnlyWrap.appendChild(wsBox);
+    soloOnlyWrap.appendChild(makeSectionTitle('全局白名单目录（跨所有非禁止会话免授权自由读写）'));
+    soloOnlyWrap.appendChild(wlBox);
+    soloOnlyWrap.appendChild(makeSectionTitle('忽略检索目录（list_dir / find_files / grep_search 自动跳过）'));
+    soloOnlyWrap.appendChild(ignBox);
+    soloOnlyWrap.appendChild(makeSectionTitle('当前窗口权限档位（基于本会话链接）'));
+    soloOnlyWrap.appendChild(permBox);
+    soloOnlyWrap.appendChild(makeSectionTitle('已授权的会话链接清单'));
+    soloOnlyWrap.appendChild(savedListEl);
+    soloOnlyWrap.appendChild(makeSectionTitle('公网入口连通性自检（配置 Google MCP 前必测）'));
+    soloOnlyWrap.appendChild(pubBox);
+
     function renderPublicCheckResult(resp) {
       if (!resp || !resp.check) return;
       const chk = resp.check;
@@ -2201,7 +3744,7 @@
       pubStatusMsg.textContent = '正在调用外部双栈 TCP 探针检测（约 2~6 秒）...';
       pubStatusMsg.style.color = '#93c5fd';
       try {
-        const res = await mcpJson('POST', '/bridge/check_public_url', {
+        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/check_public_url', {
           public_base_url: inpPubUrl.value.trim(),
           save: Boolean(saveFirst),
         });
@@ -2241,13 +3784,13 @@
 
     btnStopPlan.addEventListener('click', async () => {
       activeContinueCancelled = true;
-      await mcpJson('POST', '/bridge/task_plan', {
+      await mcpJsonForSlot('solo', 'POST', '/bridge/task_plan', {
         action: 'stop',
         conversation_id: getConversationId(),
         tab_id: TAB_ID,
         reason: 'stopped_from_modal',
       }).catch(() => null);
-      await sendHeartbeat(true);
+      await syncSession(true);
       renderTaskPlanInfo(currentTaskPlan);
     });
 
@@ -2348,7 +3891,7 @@
           btnUse.style.fontSize = '11px';
           btnUse.addEventListener('click', async () => {
             try {
-              await mcpJson('POST', '/bridge/workspaces', {
+              await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
                 action: 'bind',
                 conversation_id: getConversationId(),
                 tab_id: TAB_ID,
@@ -2358,7 +3901,7 @@
                 title: document.title,
                 save_to_list: false,
               });
-              await sendHeartbeat(true);
+              await syncSession(true);
               await refreshPermissionsPanel();
             } catch (err) {
               wsCurrentMsg.textContent = '切换工作区失败: ' + String(err && err.message ? err.message : err);
@@ -2372,7 +3915,7 @@
         btnRem.style.padding = '3px 8px';
         btnRem.style.fontSize = '11px';
         btnRem.addEventListener('click', async () => {
-          await mcpJson('POST', '/bridge/workspaces', {
+          await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
             action: 'remove_saved',
             workspace_dir: item.path,
           });
@@ -2445,7 +3988,7 @@
         btnMode.style.fontSize = '11px';
         btnMode.addEventListener('click', async () => {
           try {
-            const res = await mcpJson('POST', '/bridge/whitelist', {
+            const res = await mcpJsonForSlot('solo', 'POST', '/bridge/whitelist', {
               action: 'update',
               path: item.path,
               mode: isRo ? 'readwrite' : 'readonly',
@@ -2470,7 +4013,7 @@
           btnExec.title = '允许 cwd 设为该白名单目录的脚本在「按需询问」下免弹窗执行';
           btnExec.addEventListener('click', async () => {
             try {
-              const res = await mcpJson('POST', '/bridge/whitelist', {
+              const res = await mcpJsonForSlot('solo', 'POST', '/bridge/whitelist', {
                 action: 'update',
                 path: item.path,
                 allow_exec: !allowExec,
@@ -2489,7 +4032,7 @@
         btnRem.style.fontSize = '11px';
         btnRem.addEventListener('click', async () => {
           try {
-            const res = await mcpJson('POST', '/bridge/whitelist', {
+            const res = await mcpJsonForSlot('solo', 'POST', '/bridge/whitelist', {
               action: 'remove',
               path: item.path,
             });
@@ -2544,7 +4087,7 @@
         btnRem.style.fontSize = '11px';
         btnRem.addEventListener('click', async () => {
           try {
-            const res = await mcpJson('POST', '/bridge/ignored_dirs', {
+            const res = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs', {
               action: 'remove',
               dir: dirName,
             });
@@ -2562,23 +4105,30 @@
     refreshOpenModalIgnoredFn = renderIgnoredDirsPanel;
 
     async function refreshPermissionsPanel() {
-      if (!getToken()) {
-        permStatusMsg.textContent = '请先在下方填写本机派发的 auth.token 后测试连接。';
+      if (activeSlot !== 'solo') {
+        const snap = getSlotToken('harness')
+          ? await mcpJsonForSlot('harness', 'GET', '/bridge/status').catch(() => null)
+          : null;
+        renderHarnessStatusCard(snap);
+        return;
+      }
+      if (!getSlotToken('solo')) {
+        permStatusMsg.textContent = '请先在下方填写 🛠 单兵台 (:15672) 的 auth.token 后保存测试。';
         return;
       }
       try {
         const [snap, rulesSnap, wsSnap, wlSnap, ignSnap, planResp, pubResp] = await Promise.all([
-          mcpJson('GET', '/bridge/permissions'),
-          mcpJson('GET', '/bridge/rules').catch(() => null),
-          mcpJson('GET', '/bridge/workspaces').catch(() => null),
-          mcpJson('GET', '/bridge/whitelist').catch(() => null),
-          mcpJson('GET', '/bridge/ignored_dirs').catch(() => null),
-          mcpJson('POST', '/bridge/task_plan', {
+          mcpJsonForSlot('solo', 'GET', '/bridge/permissions'),
+          mcpJsonForSlot('solo', 'GET', '/bridge/rules').catch(() => null),
+          mcpJsonForSlot('solo', 'GET', '/bridge/workspaces').catch(() => null),
+          mcpJsonForSlot('solo', 'GET', '/bridge/whitelist').catch(() => null),
+          mcpJsonForSlot('solo', 'GET', '/bridge/ignored_dirs').catch(() => null),
+          mcpJsonForSlot('solo', 'POST', '/bridge/task_plan', {
             action: 'get',
             conversation_id: getConversationId(),
             tab_id: TAB_ID,
           }).catch(() => null),
-          mcpJson('GET', '/bridge/public_url').catch(() => null),
+          mcpJsonForSlot('solo', 'GET', '/bridge/public_url').catch(() => null),
         ]);
         if (pubResp && typeof pubResp.public_base_url === 'string' && !inpPubUrl.value.trim()) {
           inpPubUrl.value = pubResp.public_base_url;
@@ -2651,6 +4201,7 @@
             left.appendChild(subLine);
 
             const delBtn = document.createElement('button');
+            delBtn.type = 'button';
             delBtn.textContent = '撤销';
             Object.assign(delBtn.style, {
               padding: '4px 8px',
@@ -2663,11 +4214,11 @@
               flexShrink: '0',
             });
             delBtn.addEventListener('click', async () => {
-              await mcpJson('POST', '/bridge/permissions', {
+              await mcpJsonForSlot('solo', 'POST', '/bridge/permissions', {
                 action: 'delete',
                 conversation_id: item.conversation_id,
               });
-              await sendHeartbeat(true);
+              await syncSession(true);
               await refreshPermissionsPanel();
             });
             row.appendChild(left);
@@ -2701,8 +4252,8 @@
         payload.capabilities = checkedCaps;
       }
       try {
-        await mcpJson('POST', '/bridge/permissions', payload);
-        await sendHeartbeat(true);
+        await mcpJsonForSlot('solo', 'POST', '/bridge/permissions', payload);
+        await syncSession(true);
         await refreshPermissionsPanel();
         permStatusMsg.style.color = '#34d399';
       } catch (err) {
@@ -2711,13 +4262,13 @@
       }
     });
 
-    // --- Section 3: MCP 地址与本地 Token ---
+    // --- Section 3: 双槽位独立本地桥连接配置（同时可编辑保存） ---
     const makeField = (labelText, value, type = 'text', placeholder = '') => {
       const wrap = document.createElement('div');
-      wrap.style.marginBottom = '10px';
+      wrap.style.marginBottom = '8px';
       const lbl = document.createElement('label');
       lbl.textContent = labelText;
-      Object.assign(lbl.style, { display: 'block', fontSize: '12px', marginBottom: '4px', color: '#d4d4d8' });
+      Object.assign(lbl.style, { display: 'block', fontSize: '11.5px', marginBottom: '4px', color: '#d4d4d8' });
       const inp = document.createElement('input');
       inp.type = type;
       inp.value = value;
@@ -2725,29 +4276,101 @@
       Object.assign(inp.style, {
         width: '100%',
         boxSizing: 'border-box',
-        padding: '8px',
+        padding: '7px 8px',
         borderRadius: '6px',
         border: '1px solid #52525b',
         background: '#111214',
         color: '#fafafa',
-        fontSize: '13px',
+        fontSize: '12.5px',
       });
       wrap.appendChild(lbl);
       wrap.appendChild(inp);
       return { wrap, inp };
     };
 
-    const fUrl = makeField('本地 MCP 地址', getBaseUrl(), 'text', 'http://127.0.0.1:15672');
-    const fTok = makeField('本地派发的鉴权 Token', getToken(), 'password', 'pcmcp_...');
+    const dualConnGrid = document.createElement('div');
+    Object.assign(dualConnGrid.style, {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fit, minmax(245px, 1fr))',
+      gap: '10px',
+      marginBottom: '10px',
+    });
+
+    const soloConnCard = document.createElement('div');
+    Object.assign(soloConnCard.style, {
+      background: '#14171f',
+      border: '1px solid rgba(59, 130, 246, 0.4)',
+      borderRadius: '8px',
+      padding: '10px',
+    });
+    const soloConnTitle = document.createElement('div');
+    soloConnTitle.textContent = '🛠 槽位 1 · Gemini-Windows-Mcp 单兵台 (:15672)';
+    Object.assign(soloConnTitle.style, { fontSize: '12px', fontWeight: '700', color: '#93c5fd', marginBottom: '8px' });
+    const fSoloUrl = makeField('本地地址', getSlotBaseUrl('solo'), 'text', DEFAULT_SOLO_URL);
+    const fSoloTok = makeField('本地鉴权 Token', getSlotToken('solo'), 'password', 'pcmcp_...');
+    soloConnCard.appendChild(soloConnTitle);
+    soloConnCard.appendChild(fSoloUrl.wrap);
+    soloConnCard.appendChild(fSoloTok.wrap);
+
+    const harnessConnCard = document.createElement('div');
+    Object.assign(harnessConnCard.style, {
+      background: '#191611',
+      border: '1px solid rgba(245, 158, 11, 0.45)',
+      borderRadius: '8px',
+      padding: '10px',
+    });
+    const harnessConnTitle = document.createElement('div');
+    harnessConnTitle.textContent = '🎯 槽位 2 · Web2Pc-Harness 主从台 (:15673)';
+    Object.assign(harnessConnTitle.style, { fontSize: '12px', fontWeight: '700', color: '#fcd34d', marginBottom: '8px' });
+    const fHarnessUrl = makeField('本地地址', getSlotBaseUrl('harness'), 'text', DEFAULT_HARNESS_URL);
+    const fHarnessTok = makeField('本地鉴权 Token', getSlotToken('harness'), 'password', 'pch_...');
+    harnessConnCard.appendChild(harnessConnTitle);
+    harnessConnCard.appendChild(fHarnessUrl.wrap);
+    harnessConnCard.appendChild(fHarnessTok.wrap);
+
+    dualConnGrid.appendChild(soloConnCard);
+    dualConnGrid.appendChild(harnessConnCard);
 
     const msg = document.createElement('div');
     Object.assign(msg.style, { fontSize: '12px', minHeight: '18px', marginBottom: '10px', color: '#a1a1aa' });
     if (lastErrorMsg) msg.textContent = '上次错误: ' + lastErrorMsg;
 
+    const refreshModalSlotUI = () => {
+      const isHarness = activeSlot === 'harness';
+      btnTabSolo.style.background = !isHarness ? '#1d4ed8' : '#27272a';
+      btnTabSolo.style.borderColor = !isHarness ? '#60a5fa' : '#3f3f46';
+      btnTabSolo.style.color = !isHarness ? '#ffffff' : '#a1a1aa';
+
+      btnTabHarness.style.background = isHarness ? '#b45309' : '#27272a';
+      btnTabHarness.style.borderColor = isHarness ? '#fbbf24' : '#3f3f46';
+      btnTabHarness.style.color = isHarness ? '#ffffff' : '#a1a1aa';
+
+      harnessSectionWrap.style.display = isHarness ? 'block' : 'none';
+      soloOnlyWrap.style.display = isHarness ? 'none' : 'block';
+      soloCollapsedHint.style.display = isHarness ? 'block' : 'none';
+    };
+
+    btnTabSolo.addEventListener('click', async () => {
+      setSlotConfig('solo', fSoloUrl.inp.value, fSoloTok.inp.value);
+      setSlotConfig('harness', fHarnessUrl.inp.value, fHarnessTok.inp.value);
+      await switchSlot('solo', { manual: true });
+      refreshModalSlotUI();
+      await refreshPermissionsPanel();
+    });
+
+    btnTabHarness.addEventListener('click', async () => {
+      setSlotConfig('solo', fSoloUrl.inp.value, fSoloTok.inp.value);
+      setSlotConfig('harness', fHarnessUrl.inp.value, fHarnessTok.inp.value);
+      await switchSlot('harness', { manual: true });
+      refreshModalSlotUI();
+      await refreshPermissionsPanel();
+    });
+
     const btnRow = document.createElement('div');
     Object.assign(btnRow.style, { display: 'flex', justifyContent: 'flex-end', gap: '8px' });
 
     const btnClose = document.createElement('button');
+    btnClose.type = 'button';
     btnClose.textContent = '关闭';
     Object.assign(btnClose.style, {
       padding: '7px 14px',
@@ -2757,10 +4380,10 @@
       color: '#e4e4e7',
       cursor: 'pointer',
     });
-    btnClose.addEventListener('click', () => overlay.remove());
 
     const btnSave = document.createElement('button');
-    btnSave.textContent = '保存连接设置并测试';
+    btnSave.type = 'button';
+    btnSave.textContent = '保存双槽位连接设置并测试当前槽位';
     Object.assign(btnSave.style, {
       padding: '7px 14px',
       borderRadius: '6px',
@@ -2768,15 +4391,19 @@
       background: '#2563eb',
       color: '#ffffff',
       cursor: 'pointer',
+      fontWeight: '600',
     });
     btnSave.addEventListener('click', async () => {
-      GM_setValue(KEY_BASE_URL, fUrl.inp.value.trim().replace(/\/+$/, ''));
-      GM_setValue(KEY_TOKEN, fTok.inp.value.trim());
-      msg.textContent = '正在测试连接...';
-      await sendHeartbeat(true);
-      msg.textContent = bridgeConnected ? '连接成功！已同步会话与权限状态。' : `连接失败: ${lastErrorMsg}`;
+      setSlotConfig('solo', fSoloUrl.inp.value || DEFAULT_SOLO_URL, fSoloTok.inp.value);
+      setSlotConfig('harness', fHarnessUrl.inp.value || DEFAULT_HARNESS_URL, fHarnessTok.inp.value);
+      msg.textContent = `正在测试 ${SLOT_META[activeSlot].panelTitle} 连接...`;
+      msg.style.color = '#93c5fd';
+      await syncSession(true);
+      msg.textContent = bridgeConnected
+        ? `✅ ${SLOT_META[activeSlot].panelTitle} 连接成功！已实时同步状态。`
+        : `❌ 连接失败: ${lastErrorMsg}`;
       msg.style.color = bridgeConnected ? '#34d399' : '#f87171';
-      if (bridgeConnected) await refreshPermissionsPanel();
+      await refreshPermissionsPanel();
     });
 
     btnRow.appendChild(btnClose);
@@ -2786,7 +4413,7 @@
       btnPickFolder.disabled = true;
       btnPickFolder.textContent = '请在系统弹窗选择文件夹...';
       try {
-        const res = await mcpJson('POST', '/bridge/workspaces', {
+        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
           action: 'pick_folder',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
@@ -2797,7 +4424,7 @@
           initial_dir: (currentWorkspace && currentWorkspace.workspace_dir) || '',
         });
         if (res && !res.cancelled) {
-          await sendHeartbeat(true);
+          await syncSession(true);
           await refreshPermissionsPanel();
         }
       } catch (err) {
@@ -2813,7 +4440,7 @@
       try {
         const dir = inpWsDir.value.trim();
         if (!dir) throw new Error('请输入要保存的文件夹路径');
-        await mcpJson('POST', '/bridge/workspaces', {
+        await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
           action: 'add_saved',
           workspace_dir: dir,
         });
@@ -2829,7 +4456,7 @@
       try {
         const dir = inpWsDir.value.trim();
         if (!dir) throw new Error('请输入要绑定到当前会话的文件夹路径');
-        await mcpJson('POST', '/bridge/workspaces', {
+        await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
           action: 'bind',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
@@ -2840,7 +4467,7 @@
           save_to_list: true,
         });
         inpWsDir.value = '';
-        await sendHeartbeat(true);
+        await syncSession(true);
         await refreshPermissionsPanel();
       } catch (err) {
         wsCurrentMsg.textContent = '绑定工作区失败: ' + String(err && err.message ? err.message : err);
@@ -2850,12 +4477,12 @@
 
     btnResetDefaultWs.addEventListener('click', async () => {
       try {
-        await mcpJson('POST', '/bridge/workspaces', {
+        await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
           action: 'unbind',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
         });
-        await sendHeartbeat(true);
+        await syncSession(true);
         await refreshPermissionsPanel();
       } catch (err) {
         wsCurrentMsg.textContent = '恢复默认工作区失败: ' + String(err && err.message ? err.message : err);
@@ -2865,12 +4492,12 @@
 
     btnForceReinject.addEventListener('click', async () => {
       try {
-        await mcpJson('POST', '/bridge/rules', {
+        await mcpJsonForSlot('solo', 'POST', '/bridge/rules', {
           action: 'reset_session',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
         });
-        await sendHeartbeat(true);
+        await syncSession(true);
         await refreshPermissionsPanel();
       } catch (err) {
         rulesInfoMsg.textContent = '重置重注状态失败: ' + String(err && err.message ? err.message : err);
@@ -2882,7 +4509,7 @@
       btnPickWlFolder.disabled = true;
       btnPickWlFolder.textContent = '请在系统弹窗选择文件夹...';
       try {
-        const res = await mcpJson('POST', '/bridge/whitelist', {
+        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/whitelist', {
           action: 'pick_folder',
           mode: chkWlReadonly.checked ? 'readonly' : 'readwrite',
           allow_exec: !chkWlReadonly.checked && chkWlExec.checked,
@@ -2906,7 +4533,7 @@
       try {
         const dir = inpWlDir.value.trim();
         if (!dir) throw new Error('请输入要加入全局白名单的文件夹路径');
-        const res = await mcpJson('POST', '/bridge/whitelist', {
+        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/whitelist', {
           action: 'add',
           path: dir,
           mode: chkWlReadonly.checked ? 'readonly' : 'readwrite',
@@ -2926,7 +4553,7 @@
       btnPickIgnFolder.disabled = true;
       btnPickIgnFolder.textContent = '请在系统弹窗选择文件夹...';
       try {
-        const res = await mcpJson('POST', '/bridge/ignored_dirs', { action: 'pick_folder' });
+        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs', { action: 'pick_folder' });
         if (res && !res.cancelled) {
           renderIgnoredDirsPanel(res);
           ignInfoMsg.textContent = `✅ 已将 ${(res.added || []).join(', ')} 永久写入 config.json 的 ignored_dirs。`;
@@ -2946,7 +4573,7 @@
         const raw = inpIgnDir.value.trim();
         if (!raw) throw new Error('请输入目录名、通配符或目录路径');
         const parts = raw.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
-        const res = await mcpJson('POST', '/bridge/ignored_dirs', {
+        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs', {
           action: 'add',
           dirs: parts,
         });
@@ -2962,28 +4589,19 @@
 
     const closeModal = () => {
       refreshOpenModalIgnoredFn = null;
+      refreshOpenModalHarnessFn = null;
       overlay.remove();
     };
-    btnClose.onclick = null;
     btnClose.addEventListener('click', closeModal);
 
     card.appendChild(h3);
     card.appendChild(info);
-    card.appendChild(makeSectionTitle('当前窗口工作区目录（独立切换与规则同步）'));
-    card.appendChild(wsBox);
-    card.appendChild(makeSectionTitle('全局白名单目录（跨所有非禁止会话免授权自由读写）'));
-    card.appendChild(wlBox);
-    card.appendChild(makeSectionTitle('忽略检索目录（list_dir / find_files / grep_search 自动跳过）'));
-    card.appendChild(ignBox);
-    card.appendChild(makeSectionTitle('当前窗口权限档位（基于本会话链接）'));
-    card.appendChild(permBox);
-    card.appendChild(makeSectionTitle('已授权的会话链接清单'));
-    card.appendChild(savedListEl);
-    card.appendChild(makeSectionTitle('公网入口连通性自检（配置 Google MCP 前必测）'));
-    card.appendChild(pubBox);
-    card.appendChild(makeSectionTitle('本地桥接连接配置'));
-    card.appendChild(fUrl.wrap);
-    card.appendChild(fTok.wrap);
+    card.appendChild(slotSwitchBar);
+    card.appendChild(harnessSectionWrap);
+    card.appendChild(soloCollapsedHint);
+    card.appendChild(soloOnlyWrap);
+    card.appendChild(makeSectionTitle('双槽位本地连接配置（Solo :15672 & Harness :15673 独立保存）'));
+    card.appendChild(dualConnGrid);
     card.appendChild(msg);
     card.appendChild(btnRow);
     overlay.appendChild(card);
@@ -2991,22 +4609,75 @@
       if (e.target === overlay) closeModal();
     });
     document.body.appendChild(overlay);
+
+    refreshModalSlotUI();
     refreshPermissionsPanel();
   }
 
   // -------------------------------------------------------------------------
-  // 启动入口
+  // 启动入口与初始按会话记忆恢复
   // -------------------------------------------------------------------------
+  const initialCid = getConversationId();
+  if (initialCid && isSlotMemoryEnabled()) {
+    const initialRemembered = getRememberedSlotForConversation(initialCid);
+    if (initialRemembered && initialRemembered !== activeSlot) {
+      activeSlot = initialRemembered;
+      GM_setValue(KEY_ACTIVE_SLOT, initialRemembered);
+    }
+  }
+
   hookNetwork();
   ensurePill();
   watchNavigation();
 
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('🔐 管理当前窗口权限与桥接设置', openConfigModal);
-    GM_registerMenuCommand('🔄 立即同步当前会话 ID', () => sendHeartbeat(true));
+    GM_registerMenuCommand('🔀 一键切换槽位 (🛠 单兵 :15672 ↔ 🎯 主从 :15673)', toggleSlotQuick);
+    GM_registerMenuCommand('🔔 [主从] 唤醒主控审计 (POST /bridge/nudge_audit)', () => {
+      triggerNudgeAudit().catch(() => {});
+    });
+    GM_registerMenuCommand('🔐 打开 Gemini Local MCP Bridge 控制台', openConfigModal);
+    GM_registerMenuCommand('🔄 立即同步当前会话 ID', () => syncSession(true));
   }
 
-  sendHeartbeat(true);
-  setInterval(() => sendHeartbeat(false), 2000);
+  syncSession(true);
+  setInterval(() => syncSession(false), 2000);
   setInterval(pollTasksOnce, 900);
+
+  // 恢复因「跨设备手机远程派单」触发自动 reload 同步后暂存的唤醒单
+  (async function resumePendingRemoteSyncWakeup() {
+    let raw = null;
+    try {
+      raw = sessionStorage.getItem(SESSION_KEY_REMOTE_SYNC_WAKEUP);
+      if (raw) sessionStorage.removeItem(SESSION_KEY_REMOTE_SYNC_WAKEUP);
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    try {
+      const saved = JSON.parse(raw);
+      if (!saved || !saved.task || Date.now() - Number(saved.savedAt || 0) > 90000) {
+        return;
+      }
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 25000) {
+        if (getEditorBox() && !isGenerating()) break;
+        await sleep(400);
+      }
+      await sleep(1200);
+      if (taskRunning) return;
+      taskRunning = true;
+      try {
+        await runContinueTurnTask(saved.task, saved.targetSlot || 'harness', { afterRemoteReload: true });
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        const tid = String(saved.task.task_id || saved.task.id || '');
+        if (tid) {
+          await completeTask(tid, 'failed', { error: msg }, saved.targetSlot || 'harness').catch(() => {});
+        }
+      } finally {
+        taskRunning = false;
+        setTimeout(updatePill, 2000);
+      }
+    } catch {}
+  })();
 })();

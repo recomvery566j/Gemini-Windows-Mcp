@@ -3455,7 +3455,11 @@ button{{padding:.5rem 1.2rem;font-size:1rem}}</style></head><body>
             if path.startswith("/bridge/file/"):
                 self._handle_bridge_file_download(path)
                 return
-            if path == "/bridge/pc-work-mcp-gemini.user.js":
+            if path in (
+                "/bridge/pc-work-mcp-gemini.user.js",
+                "/bridge/gemini-local-mcp-bridge.user.js",
+                "/bridge/pc-mcp-dual-bridge.user.js",
+            ):
                 self._handle_bridge_userscript()
                 return
             self._respond_json(404, {"error": "not found"})
@@ -4132,8 +4136,10 @@ button{{padding:.5rem 1.2rem;font-size:1rem}}</style></head><body>
         proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip() or "http"
         base_url = f"{proto}://{host}"
         token = self._extract_token()
-        txt = txt.replace('"__PC_WORK_MCP_BASE_URL__"', json.dumps(base_url)).replace(
-            '"__PC_WORK_MCP_TOKEN__"', json.dumps(token)
+        txt = (
+            txt.replace('"__PC_WORK_MCP_BASE_URL__"', json.dumps(base_url))
+            .replace('"__PC_WORK_MCP_TOKEN__"', json.dumps(token))
+            .replace('"__EMBEDDED_DEFAULT_SLOT__"', '"solo"')
         )
         self._respond_text(200, txt, "application/javascript; charset=utf-8")
 
@@ -4203,8 +4209,9 @@ def _print_issued_token_banner(res: dict, cfg_path: Path):
     print(f"1. 后续从安装目录启动服务：python \"{mcp_dir / 'server.py'}\"")
     print("2. 连接 Google / Gemini MCP 时，将该 token 作为 Bearer Token 或 OAuth 授权页口令。")
     print(
-        f"3. 【推荐】安装油猴桥接脚本实现按会话链接细化权限（未装时默认兜底）：\n"
-        f"   http://127.0.0.1:{port_now}/bridge/pc-work-mcp-gemini.user.js?token={res['token']}"
+        f"3. 【推荐】安装统一油猴桥接脚本 Gemini Local MCP Bridge 实现按会话链接细化权限：\n"
+        f"   http://127.0.0.1:{port_now}/bridge/gemini-local-mcp-bridge.user.js?token={res['token']}\n"
+        f"   （注：该脚本与姐妹主从项目 Web2Pc-Harness [:15673] 共用，两个后端物理分立、不做融合。）"
     )
     print("   （授权规则基于各自会话链接，由本地桥直接掌控，不由会话内 Agent 或 Google 掌管。）")
 
