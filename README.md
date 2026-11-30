@@ -1,5 +1,7 @@
 # Gemini-Windows-Mcp (`pc-work-mcp`) · Windows 本机单兵工作台 MCP 服务
 
+> **语言 / Language：** 简体中文 | [English](README.en.md)
+
 > ### 🔗 双独立项目导航（物理分立 · 职责不同 · 共用同一份前端油猴桥）
 > 本项目与姐妹主从编排项目通过浏览器端的统一油猴脚本 **`Gemini Local MCP Bridge`** 按槽位切换连接，但**两个后端仓库完全独立、绝不做工具面融合**（规避主控越权改代码及云端 MCP 网关历史工具缓存串扰）：
 > - 🛠 **单兵工作台底座（本仓库，默认 `:15672`）**：[**`recomvery566j/Gemini-Windows-Mcp`**](https://github.com/recomvery566j/Gemini-Windows-Mcp) —— Web 端 Gemini 亲自读写改本地文件、跑 PowerShell / Python / Bash、收发媒体与单兵续跑。
@@ -175,3 +177,11 @@ python "<你的工作区路径>\Gemini-Windows-Mcp\server.py"
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+---
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE) 发布，可自由使用、修改、分发与商用，请保留版权与许可声明。
+
+Copyright (c) 2026 recomvery566j
