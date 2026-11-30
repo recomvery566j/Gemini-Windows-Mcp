@@ -51,6 +51,16 @@ from search_tools import (  # noqa: E402
     normalize_ignore_entry,
 )
 from security import PermissionDeniedByUser, WorkspaceBoundaryGuard, resolve_path  # noqa: E402
+from session_ledger import (  # noqa: E402
+    DEFAULT_LEDGER_DIR_NAME,
+    DEFAULT_LEDGER_INJECT_EVERY_CALLS,
+    DEFAULT_LEDGER_INJECT_EVERY_OUTPUT_CHARS,
+    DEFAULT_LEDGER_MAX_KEYS_CHARS,
+    DEFAULT_LEDGER_MAX_RECENT_KEYS,
+    DEFAULT_LEDGER_MAX_SNAPSHOT_CHARS,
+    DEFAULT_LEDGER_TURN_GAP_SEC,
+    SessionLedgerManager,
+)
 from snapshot import SnapshotManager  # noqa: E402
 from task_plans import TaskPlanManager  # noqa: E402
 from workspace_rules import (  # noqa: E402
@@ -159,6 +169,16 @@ DEFAULT_CONFIG = {
         "reinject_every_output_chars": DEFAULT_REINJECT_EVERY_OUTPUT_CHARS,
         "max_total_chars": DEFAULT_MAX_TOTAL_CHARS,
         "patterns": list(DEFAULT_RULE_PATTERNS),
+    },
+    "session_ledger": {
+        "enabled": True,
+        "dir_name": DEFAULT_LEDGER_DIR_NAME,
+        "turn_gap_sec": DEFAULT_LEDGER_TURN_GAP_SEC,
+        "inject_every_calls": DEFAULT_LEDGER_INJECT_EVERY_CALLS,
+        "inject_every_output_chars": DEFAULT_LEDGER_INJECT_EVERY_OUTPUT_CHARS,
+        "max_snapshot_chars": DEFAULT_LEDGER_MAX_SNAPSHOT_CHARS,
+        "max_recent_keys": DEFAULT_LEDGER_MAX_RECENT_KEYS,
+        "max_keys_chars": DEFAULT_LEDGER_MAX_KEYS_CHARS,
     },
     "post_edit_checks": {
         "syntax_check": True,
@@ -1720,12 +1740,14 @@ class McpCore:
             blocked_prefixes=self.guard.blocked_read_prefixes,
         )
         self.task_plans = TaskPlanManager(task_plan_store_file, cfg)
+        self.ledger = SessionLedgerManager(cfg)
         self.bridge = BridgeManager(
             snapshot_mgr=self.snapshots,
             permission_mgr=self.permissions,
             rules_mgr=self.rules,
             workspace_mgr=self.workspaces,
             task_plan_mgr=self.task_plans,
+            ledger_mgr=self.ledger,
         )
         self.started = time.time()
         self.stats = {"requests": 0, "tool_calls": {}}
@@ -1861,7 +1883,11 @@ class McpCore:
                     "并在正文中写明建议屏蔽的目录名/路径后立即停止当前回合输出，待你停笔后油猴插件会在页面弹窗由用户一键保存并永久生效。"
                     "【动态工作区规则注入】若工作区存在规则文档（AGENTS.md / GEMINI.md / .gemini/rules/*.md），"
                     "服务端会在会话首次调用任意工具、规则文件发生变动、或达到重锚阈值（默认每 20 步调用或累计 96,000 字符工具输出）时，"
-                    "自动在工具返回末尾附带 <workspace_rules> 块；收到后请将其视为当前工作区的权威约束执行。 "
+                    "自动在工具返回末尾附带 <workspace_rules> 块；收到后请将其视为当前工作区的权威约束执行。"
+                    "【会话工作账本与防压缩哨兵】为对抗网页端不可见的后台上下文压缩，每个会话均绑定一份独立账本（.mcp_sessions/<cid>.md，路径见 workspace_status.session_ledger 或 <session_ledger_protocol>）："
+                    "顶部为 <!-- ledger: rev=N | keys=... --> 与 ≤1,500 字的 ## SNAPSHOT 热状态，底部为只追加的 ## LEDGER 事实流水（严禁覆写删除，破坏性覆写会被服务端拦截）。"
+                    "纯闲聊回合不写；产生代码改动、关键发现或跨轮决策的回合结束前，用 write_file(mode='append') 追加 3~5 行到 ## LEDGER（仅决策变更或每 5~8 轮用 edit_file 整理顶部 SNAPSHOT）。"
+                    "当工具返回尾部附带 <session_ledger_head> 哨兵时，先核对 rev 与 recent_keys：与记忆完全吻合则跳过读取以省上下文；若陌生或进度落后即证明已遭压缩，请先 read_file 读取顶部 SNAPSHOT 恢复记忆。 "
                     + MEDIA_BOUNDARY_NOTICE + " " + ENV_ADAPT_AND_SAFETY_NOTICE
                 ),
             }
@@ -1914,6 +1940,7 @@ class McpCore:
                 for item in result["content"]
                 if isinstance(item, dict) and item.get("type") == "text"
             )
+            extra_blocks: list[str] = []
             inj = self.rules.maybe_build_injection(
                 session_key=session_key,
                 cid=auth_info.get("conversation_id"),
@@ -1922,6 +1949,39 @@ class McpCore:
                 default_rules_dir=active_ws,
             )
             if inj:
+                extra_blocks.append(inj["text"])
+                if inj.get("reason") != "rules_removed":
+                    proto_block = self.ledger.build_rules_protocol_block(
+                        active_ws=active_ws,
+                        cid=auth_info.get("conversation_id"),
+                        tab_id=auth_info.get("tab_id"),
+                        mcp_session_id=mcp_session_id,
+                    )
+                    if proto_block:
+                        extra_blocks.append(proto_block)
+
+            touched_path = None
+            if name in ("write_file", "edit_file") and isinstance(args.get("path"), str) and args["path"].strip():
+                try:
+                    touched_path = resolve_path(args["path"], base_dir=active_ws)
+                except Exception:  # noqa: BLE001
+                    touched_path = None
+
+            sentinel = self.ledger.maybe_build_sentinel(
+                session_key=session_key,
+                active_ws=active_ws,
+                cid=auth_info.get("conversation_id"),
+                tab_id=auth_info.get("tab_id"),
+                mcp_session_id=mcp_session_id,
+                tool_name=name,
+                touched_path=touched_path,
+                output_chars=output_chars,
+            )
+            if sentinel:
+                extra_blocks.append(sentinel["text"])
+
+            if extra_blocks:
+                combined_extra = "\n\n".join(extra_blocks)
                 result = dict(result)
                 content_list = list(result["content"])
                 last_text_idx = None
@@ -1933,10 +1993,10 @@ class McpCore:
                 if last_text_idx is not None:
                     merged_item = dict(content_list[last_text_idx])
                     base_text = merged_item.get("text") or ""
-                    merged_item["text"] = f"{base_text}\n\n{inj['text']}" if base_text else inj["text"]
+                    merged_item["text"] = f"{base_text}\n\n{combined_extra}" if base_text else combined_extra
                     content_list[last_text_idx] = merged_item
                 else:
-                    content_list.append({"type": "text", "text": inj["text"]})
+                    content_list.append({"type": "text", "text": combined_extra})
                 result["content"] = content_list
         return result
 
@@ -2061,6 +2121,13 @@ class McpCore:
                         cid=auth_info.get("conversation_id"),
                         tab_id=auth_info.get("tab_id"),
                     ).get("plan"),
+                    "session_ledger": self.ledger.peek_status(
+                        session_key=session_key,
+                        active_ws=active_ws,
+                        cid=auth_info.get("conversation_id"),
+                        tab_id=auth_info.get("tab_id"),
+                        mcp_session_id=(session_key[4:] if session_key.startswith("mcp:") else None),
+                    ),
                     "boundary_notice": {
                         "effective_as_of": BOUNDARY_EFFECTIVE_DATE,
                         "gemini_web_sandbox_export": "blocked (Gemini网页端的生图内容被锁定在沙箱内，无法通过回传的方式落盘)",
@@ -2155,6 +2222,10 @@ class McpCore:
                 mode = str(args.get("mode") or "overwrite").lower()
                 enc = str(args.get("encoding") or "utf-8")
                 p = self.guard.check_write("write_file", path_str, f"mode={mode}, chars={len(content)}", active_workspace=active_ws)
+                if mode == "overwrite":
+                    ledger_err = self.ledger.guard_overwrite(p, content)
+                    if ledger_err:
+                        return text_result(ledger_err, is_error=True)
                 snap_path = snap_mgr.backup(p) if mode == "overwrite" else None
                 p.parent.mkdir(parents=True, exist_ok=True)
                 file_mode = "a" if mode == "append" else "w"

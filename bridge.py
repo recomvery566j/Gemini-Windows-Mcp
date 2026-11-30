@@ -37,6 +37,7 @@ class BridgeManager:
         rules_mgr=None,
         workspace_mgr=None,
         task_plan_mgr=None,
+        ledger_mgr=None,
         tab_ttl_sec: float = 30.0,
         task_ttl_sec: float = 1800.0,
     ):
@@ -45,6 +46,7 @@ class BridgeManager:
         self.rules_mgr = rules_mgr
         self.workspace_mgr = workspace_mgr
         self.task_plan_mgr = task_plan_mgr
+        self.ledger_mgr = ledger_mgr
         self.tab_ttl_sec = max(5.0, float(tab_ttl_sec))
         self.task_ttl_sec = max(60.0, float(task_ttl_sec))
         self.lock = threading.Lock()
@@ -198,6 +200,12 @@ class BridgeManager:
             elif prev_cid:
                 self.task_plan_mgr.bind_tab_to_conversation(tab_id, None)
             task_plan_view = self.task_plan_mgr.get_plan(cid=cid, tab_id=tab_id).get("plan")
+
+        if self.ledger_mgr is not None:
+            if cid:
+                self.ledger_mgr.bind_tab_to_conversation(tab_id, cid, active_ws=active_ws_dir)
+            elif prev_cid:
+                self.ledger_mgr.bind_tab_to_conversation(tab_id, None, active_ws=active_ws_dir)
 
         return {
             "ok": True,
@@ -473,6 +481,11 @@ class BridgeManager:
             self.rules_mgr.bind_tab_to_conversation(tab_id, cid)
         if self.task_plan_mgr is not None and prev_tab_cid != cid and cid:
             self.task_plan_mgr.bind_tab_to_conversation(tab_id, cid)
+        if self.ledger_mgr is not None and prev_tab_cid != cid and cid:
+            ws_dir = None
+            if self.workspace_mgr is not None:
+                ws_dir = Path(self.workspace_mgr.get_effective_workspace(cid=cid, tab_id=tab_id)["workspace_dir"])
+            self.ledger_mgr.bind_tab_to_conversation(tab_id, cid, active_ws=ws_dir)
 
         with self.lock:
 

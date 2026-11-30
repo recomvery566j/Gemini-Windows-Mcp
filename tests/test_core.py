@@ -2307,6 +2307,135 @@ class TestMcpCore(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_session_ledger_sentinel_guard_and_migration(self):
+        """Session ledger: protocol addendum, sentinel cadence, append-only overwrite guard, tab->cid migration, search ignore."""
+        from session_ledger import SessionLedgerManager
+
+        cfg_ledger = deep_merge(self.cfg, {
+            "workspace_rules": {
+                "enabled": True,
+                "reinject_every_calls": 20,
+                "reinject_every_output_chars": 96000,
+            },
+            "session_ledger": {
+                "enabled": True,
+                "dir_name": ".mcp_sessions",
+                "turn_gap_sec": 10.0,
+                "inject_every_calls": 3,
+                "inject_every_output_chars": 500,
+                "max_snapshot_chars": 1500,
+            },
+        })
+        core = McpCore(cfg_ledger, approval_cb=lambda *a: (False, False))
+
+        # 1) No ledger yet -> workspace_status stays clean JSON and reports session_ledger metadata
+        ws0 = core.handle("tools/call", {"name": "workspace_status", "arguments": {}})
+        ws0_obj = json.loads(ws0["content"][0]["text"])
+        self.assertTrue(ws0_obj["session_ledger"]["enabled"])
+        self.assertFalse(ws0_obj["session_ledger"]["exists"])
+        ledger_path = Path(ws0_obj["session_ledger"]["ledger_path"])
+        self.assertEqual(ledger_path.parent.name, ".mcp_sessions")
+
+        # 2) Creating AGENTS.md attaches <session_ledger_protocol> alongside <workspace_rules>
+        (self.ws / "AGENTS.md").write_text("Project Rule 1.", encoding="utf-8")
+        probe = self.ws / "probe.txt"
+        probe.write_text("hello", encoding="utf-8")
+        r_rules = core.handle("tools/call", {"name": "read_file", "arguments": {"path": str(probe)}})
+        self.assertIn("<workspace_rules", r_rules["content"][0]["text"])
+        self.assertIn("<session_ledger_protocol", r_rules["content"][0]["text"])
+        self.assertNotIn("<session_ledger_head ", r_rules["content"][0]["text"])
+
+        # 3) Write initial ledger -> self-write does NOT echo sentinel back on the write call itself
+        initial_md = (
+            "<!-- ledger: rev=2 | keys=计费分析 | 代理结论 -->\n"
+            "## SNAPSHOT\n"
+            "- 目标：完成防压缩会话账本\n\n"
+            "## LEDGER\n"
+            "- [R1] 确认 #1886 三阶段监控机制\n"
+            "- [R2] 决定采用哨兵头+双层账本\n"
+        )
+        r_write = core.handle("tools/call", {
+            "name": "write_file",
+            "arguments": {"path": str(ledger_path), "content": initial_md},
+        })
+        self.assertFalse(r_write["isError"])
+        self.assertNotIn("<session_ledger_head", r_write["content"][0]["text"])
+
+        # 4) Append-only guard blocks destructive overwrite that drops ## LEDGER entries
+        bad_overwrite = (
+            "<!-- ledger: rev=3 | keys=失忆重写 -->\n"
+            "## SNAPSHOT\n"
+            "- 我好像忘了前面\n\n"
+            "## LEDGER\n"
+            "- [R1] 确认 #1886 三阶段监控机制\n"
+        )
+        r_bad = core.handle("tools/call", {
+            "name": "write_file",
+            "arguments": {"path": str(ledger_path), "content": bad_overwrite},
+        })
+        self.assertTrue(r_bad["isError"])
+        self.assertIn("已拦截对会话工作账本的破坏性覆写", r_bad["content"][0]["text"])
+
+        # Valid append succeeds and updates rev/entries
+        r_app = core.handle("tools/call", {
+            "name": "write_file",
+            "arguments": {
+                "path": str(ledger_path),
+                "mode": "append",
+                "content": "- [R3] 完成 session_ledger.py 编写\n",
+            },
+        })
+        self.assertFalse(r_app["isError"])
+
+        # 5) Next 2 small calls stay quiet; 3rd call triggers periodic_calls sentinel merged into single text block
+        r1 = core.handle("tools/call", {"name": "read_file", "arguments": {"path": str(probe)}})
+        self.assertNotIn("<session_ledger_head", r1["content"][0]["text"])
+        r2 = core.handle("tools/call", {"name": "read_file", "arguments": {"path": str(probe)}})
+        self.assertNotIn("<session_ledger_head", r2["content"][0]["text"])
+        r3 = core.handle("tools/call", {"name": "read_file", "arguments": {"path": str(probe)}})
+        self.assertEqual(len(r3["content"]), 1)
+        self.assertIn("<session_ledger_head", r3["content"][0]["text"])
+        self.assertIn('reason="periodic_calls"', r3["content"][0]["text"])
+        self.assertIn('entries="3"', r3["content"][0]["text"])
+        self.assertIn("计费分析 | 代理结论", r3["content"][0]["text"])
+
+        # 6) Large output triggers output_volume sentinel early
+        big_p = self.ws / "big_ledger_test.txt"
+        big_p.write_text("Z" * 600, encoding="utf-8")
+        r_vol = core.handle("tools/call", {"name": "read_file", "arguments": {"path": str(big_p)}})
+        self.assertIn("<session_ledger_head", r_vol["content"][0]["text"])
+        self.assertIn('reason="output_volume"', r_vol["content"][0]["text"])
+
+        # 7) Simulated turn gap triggers turn_start sentinel
+        mgr = SessionLedgerManager({"session_ledger": {"turn_gap_sec": 10.0}})
+        s1 = mgr.maybe_build_sentinel(session_key="cid:t1", active_ws=self.ws, cid="t1", now=100.0)
+        self.assertIsNone(s1)
+        t1_file = mgr.resolve_ledger_path(self.ws, cid="t1")
+        t1_file.parent.mkdir(parents=True, exist_ok=True)
+        t1_file.write_text("## SNAPSHOT\n- ok\n\n## LEDGER\n- [R1] init\n", encoding="utf-8")
+        s_init = mgr.maybe_build_sentinel(session_key="cid:t1", active_ws=self.ws, cid="t1", now=101.0)
+        self.assertIsNotNone(s_init)
+        self.assertEqual(s_init["reason"], "initial")
+        s_same = mgr.maybe_build_sentinel(session_key="cid:t1", active_ws=self.ws, cid="t1", now=105.0)
+        self.assertIsNone(s_same)
+        s_turn = mgr.maybe_build_sentinel(session_key="cid:t1", active_ws=self.ws, cid="t1", now=120.0)
+        self.assertIsNotNone(s_turn)
+        self.assertEqual(s_turn["reason"], "turn_start")
+
+        # 8) Tab -> CID ledger file migration
+        tab_file = mgr.resolve_ledger_path(self.ws, tab_id="tab_abc")
+        tab_file.write_text("## SNAPSHOT\n- tab1\n\n## LEDGER\n- [R1] first turn\n", encoding="utf-8")
+        mgr.bind_tab_to_conversation("tab_abc", "cid_migrated_99", active_ws=self.ws)
+        cid_file = mgr.resolve_ledger_path(self.ws, cid="cid_migrated_99")
+        self.assertFalse(tab_file.exists())
+        self.assertTrue(cid_file.is_file())
+
+        # 9) .mcp_sessions is ignored by default in find_files & grep_search
+        r_find = core.handle("tools/call", {"name": "find_files", "arguments": {"path": ".", "pattern": "*.md"}})
+        self.assertNotIn(".mcp_sessions", r_find["content"][0]["text"])
+        r_grep = core.handle("tools/call", {"name": "grep_search", "arguments": {"path": ".", "query": "session_ledger.py"}})
+        self.assertNotIn(".mcp_sessions", r_grep["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

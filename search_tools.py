@@ -15,6 +15,7 @@ DEFAULT_IGNORED_DIRS = frozenset({
     ".venv",
     "venv",
     ".mcp_snapshots",
+    ".mcp_sessions",
     ".tmp_outputs",
     ".pytest_cache",
     ".mypy_cache",
